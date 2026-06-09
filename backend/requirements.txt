@@ -1,0 +1,17 @@
+# Core
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+pydantic>=2.5.0
+
+# Scraping & parsing artikel
+newspaper3k>=0.2.8          # untuk article_parser.py (newspaper.Article)
+readability-lxml>=0.8.1     # untuk fallback parsing
+lxml>=4.9.0                 # dependency readability
+
+# HTTP requests (opsional, tapi sering dipakai)
+requests>=2.31.0
+beautifulsoup4>=4.12.0
+html5lib>=1.1
+
+# Job manager (sesuaikan jika menggunakan file job_manager.py sendiri)
+# Jika job_manager adalah modul internal Anda, cukup pastikan file .py ada di path yang benar.

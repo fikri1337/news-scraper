@@ -1,0 +1,47 @@
+{
+  "mode": "keyword",
+  "query": "makananbergizigeratis",
+  "scraped_at": "2026-06-09T14:43:21.577475",
+  "total_fetched": 2,
+  "sources_used": [
+    "google_rss"
+  ],
+  "articles": [
+    {
+      "article_id": "009c61d05016",
+      "rank": 1,
+      "title": "Program MBG Kita Dukung, Tapi Harus Dievaluasi Kembali Pengelolaanya - zonamerdeka.com",
+      "url": "https://news.google.com/rss/articles/CBMigAFBVV95cUxONnRLcE5IWm9OYmFNU01oSmNQYjNtNWxhdUZvOEJMUW5Rak5wNGtnQWJKZGl5X05MMHFTbGdGQmhCM2Y5Y0JZNzVvSUhNZHNyMXl0QUFDWjRCcXBtVkNJV0s5MUFtUzBQaU1vX0ZNd0NDUnhZczl6Q0dhWTlVTTR0OA?oc=5",
+      "summary": "Program MBG Kita Dukung, Tapi Harus Dievaluasi Kembali Pengelolaanya &nbsp;&nbsp; zonamerdeka.com",
+      "image_url": "",
+      "author": "",
+      "source": "zonamerdeka.com",
+      "source_type": "google_rss",
+      "publish_date": "2026-05-10T12:21:00",
+      "publish_ts": 1778390460,
+      "query": "makananbergizigeratis",
+      "full_text": "",
+      "full_text_len": 0,
+      "scraped_at": "2026-06-09T14:43:22.352574"
+    },
+    {
+      "article_id": "6bdeedb1a7d7",
+      "rank": 2,
+      "title": "Menu MBG di Majalengka Diprotes, Orangtua Tiga SDN Tolak - Pikiran Rakyat Koran - Pikiran Rakyat Koran",
+      "url": "https://news.google.com/rss/articles/CBMitAFBVV95cUxQY3QxQlNreW9IS2kzYjluZVJibmlGcmhfZlUtcVJab1NmOWZ5cVRkYlhpOG5VcFRkaVJrSWMtS3VfYm54VnZ6VG0tZ1pqcnhzRG45dFlLRmMyUWQ0WVJpRzdTTVlQOGowUzNlMF80UlEtMEY1eHZyaTRMNnVWMGVEVTMwWVg5dDhNT0pmZlBWdDhocVRZSnhrSHdORi1rdWU5VnpYRzJZT0c3ZW9QWFZiMXNRTTHSAboBQVVfeXFMTXA4S1FOajFFRVJCbFJiMno4VkUwZGhJZm5EX2pJQk5HTy1KdUtsdDBqVmtSbEtCVTlmWmgxZGVuVk9vOEVDUUZmTm5lVXNEeHFzNGRDNnNnckFQM2JmZUFZbUFLaS1xbHd0UmhXZGYtZGZHY1FfVkx5aThkTnBXa2xNbjZrRUdBYkJIYVVwQmU1dlpxdUNSRzUtS3U2TjBXV1g5Y2NQU1R2anBSenBjUmFSODByQjlWcmJ3?oc=5",
+      "summary": "Menu MBG di Majalengka Diprotes, Orangtua Tiga SDN Tolak - Pikiran Rakyat Koran &nbsp;&nbsp; Pikiran Rakyat Koran",
+      "image_url": "",
+      "author": "",
+      "source": "Pikiran Rakyat Koran",
+      "source_type": "google_rss",
+      "publish_date": "2026-03-06T08:00:00",
+      "publish_ts": 1772758800,
+      "query": "makananbergizigeratis",
+      "full_text": "",
+      "full_text_len": 0,
+      "scraped_at": "2026-06-09T14:43:22.352888"
+    }
+  ],
+  "success": true,
+  "error": null
+}
