@@ -1,623 +1,246 @@
 """
-news_scraper.py
-===============
-News Scraper V1 — scraping berita by keyword / issue dari berbagai sumber.
-
-Sumber yang di-support:
-  1. Google News RSS           (paling reliable, no login needed)
-  2. Bing News Search          (sebagai backup)
-  3. NewsAPI.org               (butuh API key gratis)
-  4. GNews API                 (butuh API key gratis)
-  5. Google News via Playwright (opsional, bisa ambil lebih banyak)
+main.py — FastAPI server untuk News Scraper
 """
 
+import csv
+import io
 import os
-import re
-import json
-import time
-import random
-import hashlib
-import requests
-import traceback
-import xml.etree.ElementTree as ET
-from datetime import datetime
-from typing import List, Dict, Optional, Tuple
-from urllib.parse import quote, urlencode
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import sys
+from typing import Optional
 
-from dotenv import load_dotenv
-from colorama import Fore, init
-from playwright.sync_api import sync_playwright, Page, BrowserContext
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse, JSONResponse
+from pydantic import BaseModel, Field
 
-load_dotenv()
-init(autoreset=True)
+_ENGINE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine")
+if _ENGINE_DIR not in sys.path:
+    sys.path.insert(0, _ENGINE_DIR)
 
-# ── CONFIG ─────────────────────────────────────────────────────────────────
-HEADLESS       = os.getenv("HEADLESS", "true").lower() == "true"
-PROXY          = os.getenv("PROXY", "")
-PROFILE_DIR    = os.getenv("NEWS_PROFILE_DIR", "chrome_profile_news")
-NEWSAPI_KEY    = os.getenv("NEWSAPI_KEY", "")
-GNEWS_KEY      = os.getenv("GNEWS_KEY", "")
-DEFAULT_LANG   = os.getenv("NEWS_LANG", "id")
-DEFAULT_REGION = os.getenv("NEWS_REGION", "ID")
+from job_manager import get_job_manager
+from platforms import SITE_PLATFORMS
 
-CHROME_PROFILE = os.path.join(os.getcwd(), PROFILE_DIR)
-OUTPUT_DIR     = "output"
-os.makedirs(OUTPUT_DIR, exist_ok=True)
-os.makedirs(CHROME_PROFILE, exist_ok=True)
+app = FastAPI(title="News Scraper API", version="2.0")
+job_manager = get_job_manager()
 
-UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
-HEADERS = {
-    "User-Agent": UA,
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
-}
-
-GNEWS_RSS_BASE = "https://news.google.com/rss/search"
-BING_NEWS_BASE = "https://www.bing.com/news/search"
 
 
-# ============================================================================
-# HELPERS
-# ============================================================================
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request, exc: HTTPException):
+    detail = exc.detail
+    if isinstance(detail, dict):
+        return JSONResponse(status_code=exc.status_code, content=detail)
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"success": False, "message": str(detail), "data": {}},
+    )
 
-def _article_id(url: str, title: str = "") -> str:
-    raw = (url or title or "").strip().lower()
-    raw = re.sub(r"[?&](utm_[^&]+|ref=[^&]+)", "", raw).rstrip("/")
-    return hashlib.md5(raw.encode()).hexdigest()[:12]
 
-def _clean_text(text: str) -> str:
-    if not text:
-        return ""
-    text = re.sub(r"<[^>]+>", "", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+def ok(data=None, message: str = "OK"):
+    return {"success": True, "message": message, "data": data or {}}
 
-def _parse_rss_date(date_str: str) -> Tuple[str, int]:
-    if not date_str:
-        return "", 0
-    formats = [
-        "%a, %d %b %Y %H:%M:%S %z",
-        "%a, %d %b %Y %H:%M:%S %Z",
-        "%Y-%m-%dT%H:%M:%S%z",
-    ]
-    for fmt in formats:
-        try:
-            dt = datetime.strptime(date_str.strip(), fmt)
-            return dt.isoformat(), int(dt.timestamp())
-        except Exception:
-            pass
-    return date_str, 0
 
-def _normalize_article(raw: Dict, source_name: str, query: str, rank: int) -> Dict:
-    title     = _clean_text(raw.get("title", ""))
-    url       = (raw.get("url") or raw.get("link") or "").strip()
-    summary   = _clean_text(raw.get("summary") or raw.get("description") or raw.get("content", ""))[:1000]
-    image_url = raw.get("image") or raw.get("urlToImage") or raw.get("image_url") or ""
+def fail(message: str, status: int = 400):
+    raise HTTPException(status_code=status, detail={"success": False, "message": message})
 
-    pub_date_raw = raw.get("publishedAt") or raw.get("published") or raw.get("publish_date") or ""
-    if pub_date_raw:
-        pub_iso, pub_ts = _parse_rss_date(pub_date_raw)
+
+class KeywordSearchRequest(BaseModel):
+    keyword: str
+    max_articles: int = Field(default=200, ge=1, le=500)
+    use_playwright: bool = False
+    fetch_full_text: bool = False
+
+
+class IssueSearchRequest(BaseModel):
+    issue: str
+    max_articles: int = Field(default=300, ge=1, le=500)
+    use_playwright: bool = False
+    fetch_full_text: bool = False
+
+
+class DorkSearchRequest(BaseModel):
+    dork: str
+    max_articles: int = Field(default=100, ge=1, le=200)
+    fetch_full_text: bool = True
+    include_wayback: bool = True
+    search_engines: list[str] = Field(default_factory=lambda: ["google", "bing", "duckduckgo"])
+    dork_engines: list[str] = Field(default_factory=lambda: ["google", "bing", "duckduckgo"])
+
+
+BUILDER_PLATFORMS = SITE_PLATFORMS
+
+
+class BuilderSearchRequest(BaseModel):
+    platforms: list[str] = Field(default_factory=list)
+    keywords: list[str] = Field(default_factory=list)
+    max_articles: int = Field(default=100, ge=1, le=500)
+    fetch_full_text: bool = True
+    include_wayback: bool = True
+    use_playwright: bool = False
+    search_engines: list[str] = Field(default_factory=lambda: ["google", "bing", "duckduckgo"])
+    dork_engines: list[str] = Field(default_factory=lambda: ["google"])
+    chrome_dork: bool = True
+    chrome_keyword: bool = True
+
+
+class TrendingSearchRequest(BaseModel):
+    region: str = "ID"
+
+
+@app.get("/")
+def root():
+    return ok({"service": "news-scraper", "version": "2.0"})
+
+
+@app.get("/api/news/jobs")
+def list_jobs():
+    return ok({"jobs": job_manager.list_jobs()})
+
+
+@app.get("/api/news/jobs/{job_id}")
+def get_job(job_id: str):
+    job = job_manager.get_job(job_id)
+    if not job:
+        fail("Job tidak ditemukan", 404)
+    return ok(job)
+
+
+@app.get("/api/news/jobs/{job_id}/articles")
+def get_articles(
+    job_id: str,
+    page: int = Query(1, ge=1),
+    per_page: int = Query(20, ge=1, le=100),
+    sort: str = Query("date"),
+    source: Optional[str] = None,
+):
+    job = job_manager.get_job(job_id)
+    if not job:
+        fail("Job tidak ditemukan", 404)
+
+    articles = job_manager.get_articles(job_id)
+    if source:
+        articles = [a for a in articles if a.get("source_type") == source or a.get("source") == source]
+
+    if sort == "date":
+        articles.sort(key=lambda x: x.get("publish_ts") or 0, reverse=True)
     else:
-        pub_iso, pub_ts = "", 0
+        articles.sort(key=lambda x: x.get("rank") or 999999)
 
-    author = raw.get("author") or raw.get("creator") or ""
-    if isinstance(author, list):
-        author = ", ".join(author)
+    total = len(articles)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    start = (page - 1) * per_page
+    end = start + per_page
 
-    source = raw.get("source") or {}
-    if isinstance(source, dict):
-        source_label = source.get("name") or source_name
-    else:
-        source_label = str(source) or source_name
-
-    return {
-        "article_id":    _article_id(url, title),
-        "rank":          rank,
-        "title":         title,
-        "url":           url,
-        "summary":       summary,
-        "image_url":     image_url,
-        "author":        author,
-        "source":        source_label,
-        "source_type":   source_name,
-        "publish_date":  pub_iso,
-        "publish_ts":    pub_ts,
-        "query":         query,
-        "full_text":     raw.get("full_text", ""),
-        "full_text_len": len(raw.get("full_text", "")),
-        "scraped_at":    datetime.now().isoformat(),
-    }
+    return ok({
+        "articles": articles[start:end],
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "total_pages": total_pages,
+    })
 
 
-# ============================================================================
-# SOURCE 1: Google News RSS
-# ============================================================================
+@app.get("/api/news/jobs/{job_id}/export/csv")
+def export_csv(job_id: str):
+    job = job_manager.get_job(job_id)
+    if not job:
+        fail("Job tidak ditemukan", 404)
 
-def fetch_google_news_rss(query: str, lang: str = DEFAULT_LANG, region: str = DEFAULT_REGION, max_results: int = 100) -> List[Dict]:
-    print(Fore.CYAN + f"\n📡 [Google RSS] '{query}' lang={lang}...")
-    params = {"q": query, "hl": f"{lang}-{region}", "gl": region, "ceid": f"{region}:{lang}"}
-    url = f"{GNEWS_RSS_BASE}?{urlencode(params)}"
-    articles = []
-    try:
-        resp = requests.get(url, headers=HEADERS, timeout=20)
-        if resp.status_code != 200:
-            return []
-        root = ET.fromstring(resp.content)
-        items = root.findall(".//item")
-        for i, item in enumerate(items[:max_results], 1):
-            title   = item.findtext("title", "")
-            link    = item.findtext("link", "")
-            pub_raw = item.findtext("pubDate", "")
-            desc    = item.findtext("description", "")
-            source_el = item.find("source")
-            source_name = source_el.text if source_el is not None else ""
-            desc = re.sub(r"<[^>]+>", " ", desc).strip()
-            articles.append({
-                "title": _clean_text(title), "url": link,
-                "description": desc[:500], "source": source_name, "publishedAt": pub_raw,
-            })
-        print(Fore.GREEN + f"   ✅ Google RSS: {len(articles)} artikel")
-        return articles
-    except Exception as e:
-        print(Fore.RED + f"   ❌ Google RSS error: {e}")
-        return []
+    articles = job_manager.get_articles(job_id)
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "rank", "title", "url", "source", "author", "publish_date",
+        "summary", "full_text_len", "extract_method", "query",
+    ])
+    for a in articles:
+        writer.writerow([
+            a.get("rank", ""),
+            a.get("title", ""),
+            a.get("url", ""),
+            a.get("source", ""),
+            a.get("author", ""),
+            a.get("publish_date", ""),
+            (a.get("summary") or "")[:500],
+            a.get("full_text_len", 0),
+            a.get("extract_method", ""),
+            a.get("query", ""),
+        ])
 
-def fetch_google_news_rss_trending(region: str = DEFAULT_REGION) -> List[Dict]:
-    lang = "id" if region == "ID" else "en"
-    url = f"https://news.google.com/rss?hl={lang}-{region}&gl={region}&ceid={region}:{lang}"
-    print(Fore.CYAN + f"\n📡 [Google RSS Trending] region={region}...")
-    articles = []
-    try:
-        resp = requests.get(url, headers=HEADERS, timeout=20)
-        if resp.status_code != 200:
-            return []
-        root = ET.fromstring(resp.content)
-        items = root.findall(".//item")
-        for i, item in enumerate(items[:50], 1):
-            title   = item.findtext("title", "")
-            link    = item.findtext("link", "")
-            pub_raw = item.findtext("pubDate", "")
-            desc    = item.findtext("description", "")
-            source_el = item.find("source")
-            source_name = source_el.text if source_el is not None else ""
-            desc = re.sub(r"<[^>]+>", " ", desc).strip()
-            articles.append({
-                "title": _clean_text(title), "url": link,
-                "description": desc[:500], "source": source_name, "publishedAt": pub_raw,
-            })
-        print(Fore.GREEN + f"   ✅ Google Trending: {len(articles)} artikel")
-        return articles
-    except Exception as e:
-        print(Fore.RED + f"   ❌ Google Trending error: {e}")
-        return []
+    output.seek(0)
+    filename = f"news_{job_id}.csv"
+    return StreamingResponse(
+        iter([output.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
-# ============================================================================
-# SOURCE 2: Bing News
-# ============================================================================
-
-def fetch_bing_news(query: str, lang: str = DEFAULT_LANG, region: str = DEFAULT_REGION, max_results: int = 50) -> List[Dict]:
-    print(Fore.CYAN + f"\n📡 [Bing News] '{query}'...")
-    mkt = f"{lang}-{region}"
-    params = {"q": query, "setlang": lang, "setmkt": mkt, "count": max_results, "first": 1}
-    url = f"{BING_NEWS_BASE}?{urlencode(params)}"
-    articles = []
-    try:
-        resp = requests.get(url, headers={**HEADERS, "Referer": "https://www.bing.com/"}, timeout=20)
-        if resp.status_code != 200:
-            return []
-        html = resp.text
-        titles = re.findall(r'<a[^>]+class="title[^"]*"[^>]*>(.*?)</a>', html, re.S)
-        urls   = re.findall(r'<a[^>]+class="title[^"]*"\s+href="([^"]+)"', html)
-        descs  = re.findall(r'class="snippet[^"]*"[^>]*>(.*?)</(?:p|div|span)>', html, re.S)
-        sources = re.findall(r'class="source[^"]*"[^>]*>(.*?)</(?:span|div|a)>', html, re.S)
-        dates   = re.findall(r'datetime="([^"]+)"', html)
-        for i in range(min(len(titles), len(urls), max_results)):
-            title = _clean_text(titles[i]) if i < len(titles) else ""
-            u     = urls[i] if i < len(urls) else ""
-            if not title or not u or any(x in u for x in ["bing.com", "javascript:", "#"]):
-                continue
-            articles.append({
-                "title": title, "url": u,
-                "description": _clean_text(descs[i])[:500] if i < len(descs) else "",
-                "source": _clean_text(sources[i]) if i < len(sources) else "Bing",
-                "publishedAt": dates[i] if i < len(dates) else "",
-            })
-        # Dedup
-        seen = set()
-        unique = []
-        for a in articles:
-            aid = _article_id(a["url"], a["title"])
-            if aid not in seen:
-                seen.add(aid)
-                unique.append(a)
-        print(Fore.GREEN + f"   ✅ Bing News: {len(unique)} artikel")
-        return unique[:max_results]
-    except Exception as e:
-        print(Fore.RED + f"   ❌ Bing News error: {e}")
-        return []
+@app.post("/api/news/jobs/{job_id}/cancel")
+def cancel_job(job_id: str):
+    if not job_manager.cancel_job(job_id):
+        fail("Job tidak bisa dibatalkan", 400)
+    return ok({"job_id": job_id}, "Job dibatalkan")
 
 
-# ============================================================================
-# SOURCE 3: NewsAPI.org
-# ============================================================================
-
-def fetch_newsapi(query: str, lang: str = DEFAULT_LANG, max_results: int = 100, api_key: str = NEWSAPI_KEY) -> List[Dict]:
-    if not api_key:
-        return []
-    print(Fore.CYAN + f"\n📡 [NewsAPI] '{query}'...")
-    url = "https://newsapi.org/v2/everything"
-    params = {"q": query, "language": lang, "sortBy": "publishedAt", "pageSize": min(max_results, 100), "apiKey": api_key}
-    try:
-        resp = requests.get(url, params=params, headers=HEADERS, timeout=20)
-        if resp.status_code != 200:
-            return []
-        data = resp.json()
-        articles = data.get("articles", [])
-        print(Fore.GREEN + f"   ✅ NewsAPI: {len(articles)} artikel")
-        return articles
-    except Exception as e:
-        print(Fore.RED + f"   ❌ NewsAPI error: {e}")
-        return []
+@app.delete("/api/news/jobs/{job_id}")
+def delete_job(job_id: str):
+    if not job_manager.delete_job(job_id):
+        fail("Job tidak ditemukan", 404)
+    return ok({"job_id": job_id}, "Job dihapus")
 
 
-# ============================================================================
-# SOURCE 4: GNews API
-# ============================================================================
-
-def fetch_gnews_api(query: str, lang: str = DEFAULT_LANG, region: str = DEFAULT_REGION, max_results: int = 100, api_key: str = GNEWS_KEY) -> List[Dict]:
-    if not api_key:
-        return []
-    print(Fore.CYAN + f"\n📡 [GNews API] '{query}'...")
-    url = "https://gnews.io/api/v4/search"
-    params = {"q": query, "lang": lang, "country": region.lower(), "max": min(max_results, 100), "sortby": "publishedAt", "apikey": api_key}
-    try:
-        resp = requests.get(url, params=params, timeout=20)
-        if resp.status_code != 200:
-            return []
-        data = resp.json()
-        articles = data.get("articles", [])
-        print(Fore.GREEN + f"   ✅ GNews API: {len(articles)} artikel")
-        return articles
-    except Exception as e:
-        print(Fore.RED + f"   ❌ GNews API error: {e}")
-        return []
+def _start_job(mode: str, query: str, config: dict):
+    job_id = job_manager.create_job(mode, query, config)
+    return ok({"job_id": job_id}, "Job dimulai")
 
 
-# ============================================================================
-# SOURCE 5: Google News via Playwright
-# ============================================================================
-
-class GoogleNewsPlaywright:
-    def __init__(self):
-        self.playwright = None
-        self.context = None
-        self.page = None
-    def __enter__(self): return self
-    def __exit__(self, *_): self.close()
-    def _build_context(self) -> BrowserContext:
-        self.playwright = sync_playwright().start()
-        stealth_script = """
-            Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-            Object.defineProperty(navigator, 'plugins', {get: () => [1,2,3,4,5]});
-            window.chrome = { runtime: {} };
-            Object.defineProperty(navigator, 'languages', {get: () => ['id-ID', 'id', 'en-US']});
-            delete navigator.__proto__.webdriver;
-        """
-        args = ["--disable-blink-features=AutomationControlled", "--disable-notifications", "--no-sandbox"]
-        if PROXY:
-            args.append(f"--proxy-server={PROXY}")
-        context = self.playwright.chromium.launch_persistent_context(
-            CHROME_PROFILE, headless=HEADLESS, args=args,
-            viewport={"width": 1366, "height": 768}, user_agent=UA,
-            locale="id-ID", timezone_id="Asia/Jakarta",
-        )
-        context.on("page", lambda p: p.add_init_script(stealth_script))
-        return context
-    def initialize(self):
-        if self.context:
-            return
-        print(Fore.CYAN + "\n🌐 Membuka browser untuk Google News...")
-        self.context = self._build_context()
-        self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
-        def block_heavy(route):
-            if route.request.resource_type in ("image", "media", "font"):
-                route.abort()
-            else:
-                route.continue_()
-        self.page.route("**/*", block_heavy)
-        print(Fore.GREEN + "✅ Browser siap")
-    def close(self):
-        try:
-            if self.context:
-                self.context.close()
-            if self.playwright:
-                self.playwright.stop()
-        except Exception:
-            pass
-    def scrape_topic(self, query: str, max_articles: int = 80) -> List[Dict]:
-        self.initialize()
-        lang = DEFAULT_LANG
-        region = DEFAULT_REGION
-        url = f"https://news.google.com/search?q={quote(query)}&hl={lang}-{region}&gl={region}&ceid={region}:{lang}"
-        print(Fore.YELLOW + f"\n🌍 Buka Google News: {url[:80]}...")
-        self.page.goto(url)
-        time.sleep(4)
-        articles_raw = []
-        last_count = 0
-        for scroll in range(5):
-            try:
-                items = self.page.evaluate("""() => {
-                    const results = [];
-                    const cards = document.querySelectorAll('article');
-                    for (const card of cards) {
-                        try {
-                            const titleEl = card.querySelector('[class*="title"], h3, h4');
-                            const linkEl  = card.querySelector('a[href]');
-                            const srcEl   = card.querySelector('[class*="source"], [class*="publisher"]');
-                            const timeEl  = card.querySelector('time');
-                            const imgEl   = card.querySelector('img[src]');
-                            let title = titleEl ? titleEl.textContent.trim() : '';
-                            let link = linkEl ? linkEl.getAttribute('href') : '';
-                            if (link && link.startsWith('./')) link = 'https://news.google.com/' + link.slice(2);
-                            if (title && link) {
-                                results.push({
-                                    title, link,
-                                    source: srcEl ? srcEl.textContent.trim() : '',
-                                    publishedAt: timeEl ? (timeEl.getAttribute('datetime') || timeEl.textContent.trim()) : '',
-                                    image: imgEl ? imgEl.getAttribute('src') : ''
-                                });
-                            }
-                        } catch(e) {}
-                    }
-                    return results;
-                }""")
-                if items:
-                    articles_raw = items
-            except Exception:
-                pass
-            new_count = len(articles_raw)
-            if new_count >= max_articles:
-                break
-            if scroll > 1 and new_count == last_count:
-                break
-            last_count = new_count
-            self.page.keyboard.press("End")
-            time.sleep(random.uniform(1.5, 2.5))
-        parsed = []
-        for a in articles_raw[:max_articles]:
-            title = _clean_text(a.get("title", ""))
-            url_  = a.get("link", "")
-            if not title or not url_:
-                continue
-            parsed.append({
-                "title": title, "url": url_, "description": "",
-                "source": a.get("source", "Google News"), "publishedAt": a.get("publishedAt", ""),
-                "image": a.get("image", ""),
-            })
-        print(Fore.GREEN + f"   ✅ Playwright: {len(parsed)} artikel")
-        return parsed
+@app.post("/api/news/search/keyword")
+def search_keyword(body: KeywordSearchRequest):
+    if not body.keyword.strip():
+        fail("Keyword kosong")
+    return _start_job("keyword", body.keyword.strip(), body.model_dump())
 
 
-# ============================================================================
-# MAIN SCRAPER CLASS
-# ============================================================================
+@app.post("/api/news/search/issue")
+def search_issue(body: IssueSearchRequest):
+    if not body.issue.strip():
+        fail("Issue kosong")
+    return _start_job("issue", body.issue.strip(), body.model_dump())
 
-class NewsScraperV1:
-    def __init__(self, use_playwright: bool = False, fetch_full_text: bool = False):
-        self.use_playwright = use_playwright
-        self.fetch_full_text = fetch_full_text
-        self._playwright_scraper = None
-        self.article_parser = None  # untuk full text, bisa ditambahkan nanti
 
-    def __enter__(self): return self
-    def __exit__(self, *_): self.close()
-    def close(self):
-        if self._playwright_scraper:
-            self._playwright_scraper.close()
+@app.post("/api/news/search/dork")
+def search_dork(body: DorkSearchRequest):
+    if not body.dork.strip():
+        fail("Dork query kosong")
+    return _start_job("dork", body.dork.strip(), body.model_dump())
 
-    def _get_playwright(self) -> GoogleNewsPlaywright:
-        if not self._playwright_scraper:
-            self._playwright_scraper = GoogleNewsPlaywright()
-        return self._playwright_scraper
 
-    def _expand_issue(self, issue: str) -> List[str]:
-        issue = issue.strip()
-        expansions = [issue, f"{issue} terbaru", f"{issue} hari ini", f"berita {issue}", f"{issue} update"]
-        issue_lower = issue.lower()
-        if any(w in issue_lower for w in ["harga", "ekonomi", "bbm", "inflasi"]):
-            expansions += [f"{issue} dampak", f"{issue} solusi"]
-        elif any(w in issue_lower for w in ["pemilu", "pilkada", "politik", "presiden"]):
-            expansions += [f"{issue} hasil", f"{issue} quick count"]
-        elif any(w in issue_lower for w in ["bencana", "gempa", "banjir", "tsunami"]):
-            expansions += [f"{issue} korban", f"{issue} penanganan"]
-        elif any(w in issue_lower for w in ["covid", "virus", "penyakit"]):
-            expansions += [f"{issue} kasus", f"{issue} vaksin"]
-        return list(dict.fromkeys(expansions))
+@app.post("/api/news/search/builder")
+def search_builder(body: BuilderSearchRequest):
+    plats = [p for p in body.platforms if p in BUILDER_PLATFORMS]
+    kws = [k.strip() for k in body.keywords if k.strip()]
+    if not plats and not kws:
+        fail("Tambahkan minimal satu platform atau keyword")
+    label = " AND ".join(
+        [*(f"site:{BUILDER_PLATFORMS[p]}" for p in plats), *kws]
+    )[:200]
+    config = body.model_dump()
+    return _start_job("builder", label, config)
 
-    def _fetch_all_sources(self, query: str, max_per_source: int = 100) -> Dict[str, List[Dict]]:
-        results = {}
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            futures = {}
-            futures["google_rss"] = executor.submit(fetch_google_news_rss, query, DEFAULT_LANG, DEFAULT_REGION, max_per_source)
-            futures["bing"] = executor.submit(fetch_bing_news, query, DEFAULT_LANG, DEFAULT_REGION, max_per_source)
-            if NEWSAPI_KEY:
-                futures["newsapi"] = executor.submit(fetch_newsapi, query, DEFAULT_LANG, max_per_source, NEWSAPI_KEY)
-            if GNEWS_KEY:
-                futures["gnews_api"] = executor.submit(fetch_gnews_api, query, DEFAULT_LANG, DEFAULT_REGION, max_per_source, GNEWS_KEY)
-            if self.use_playwright:
-                futures["playwright"] = executor.submit(self._get_playwright().scrape_topic, query, max_per_source)
-            for name, fut in futures.items():
-                try:
-                    results[name] = fut.result(timeout=60)
-                except Exception as e:
-                    print(Fore.YELLOW + f"   ⚠️ {name} error: {e}")
-                    results[name] = []
-        return results
 
-    def _merge_and_dedup(self, results_map: Dict[str, List[Dict]], query: str) -> List[Dict]:
-        seen = set()
-        all_arts = []
-        rank = 1
-        priority = ["google_rss", "newsapi", "gnews_api", "bing", "playwright"]
-        for src in priority:
-            for raw in results_map.get(src, []):
-                norm = _normalize_article(raw, src, query, rank)
-                aid = norm["article_id"]
-                if aid in seen:
-                    continue
-                seen.add(aid)
-                all_arts.append(norm)
-                rank += 1
-        all_arts.sort(key=lambda x: x["publish_ts"] if x["publish_ts"] > 0 else -1, reverse=True)
-        for i, a in enumerate(all_arts, 1):
-            a["rank"] = i
-        return all_arts
-
-    def search_keyword(self, keyword: str, max_articles: int = 200, fetch_full_text: Optional[bool] = None) -> Dict:
-        result = {
-            "mode": "keyword", "query": keyword, "scraped_at": datetime.now().isoformat(),
-            "total_fetched": 0, "sources_used": [], "articles": [], "success": False, "error": None
-        }
-        kw = keyword.strip()
-        if not kw:
-            result["error"] = "Keyword kosong"
-            return result
-        print(Fore.CYAN + "\n" + "="*70)
-        print(Fore.CYAN + f"🔎 SEARCH KEYWORD: '{kw}'  (max={max_articles})")
-        print(Fore.CYAN + "="*70)
-        try:
-            max_per = min(max_articles, 100)
-            raw_map = self._fetch_all_sources(kw, max_per)
-            articles = self._merge_and_dedup(raw_map, kw)[:max_articles]
-            result.update({
-                "total_fetched": len(articles), "sources_used": [s for s, r in raw_map.items() if r],
-                "articles": articles, "success": True
-            })
-            print(Fore.GREEN + f"\n✅ '{kw}': {len(articles)} artikel unik")
-        except Exception as e:
-            traceback.print_exc()
-            result["error"] = str(e)
-        return result
-
-    def search_issue(self, issue: str, max_articles: int = 300, fetch_full_text: Optional[bool] = None) -> Dict:
-        result = {
-            "mode": "issue", "query": issue, "sub_queries": [], "scraped_at": datetime.now().isoformat(),
-            "total_fetched": 0, "sources_used": [], "articles": [], "success": False, "error": None
-        }
-        iss = issue.strip()
-        if not iss:
-            result["error"] = "Issue kosong"
-            return result
-        print(Fore.CYAN + "\n" + "="*70)
-        print(Fore.CYAN + f"📰 SEARCH ISSUE: '{iss}'  (max={max_articles})")
-        print(Fore.CYAN + "="*70)
-        try:
-            sub_queries = self._expand_issue(iss)
-            result["sub_queries"] = sub_queries
-            seen = set()
-            all_arts = []
-            all_sources = set()
-            max_per_sub = max(50, max_articles // len(sub_queries))
-            for idx, sq in enumerate(sub_queries, 1):
-                if len(all_arts) >= max_articles:
-                    break
-                raw_map = self._fetch_all_sources(sq, max_per_sub)
-                all_sources.update(s for s, r in raw_map.items() if r)
-                sub_arts = self._merge_and_dedup(raw_map, sq)
-                added = 0
-                for a in sub_arts:
-                    aid = a["article_id"]
-                    if aid in seen:
-                        continue
-                    seen.add(aid)
-                    a["sub_query"] = sq
-                    all_arts.append(a)
-                    added += 1
-                    if len(all_arts) >= max_articles:
-                        break
-                print(Fore.CYAN + f"   [{idx}] +{added} artikel (total: {len(all_arts)})")
-                if idx < len(sub_queries):
-                    time.sleep(random.uniform(1.5, 3.0))
-            all_arts.sort(key=lambda x: x["publish_ts"] if x["publish_ts"] > 0 else -1, reverse=True)
-            for i, a in enumerate(all_arts, 1):
-                a["rank"] = i
-            result.update({
-                "total_fetched": len(all_arts), "sources_used": list(all_sources),
-                "articles": all_arts, "success": True
-            })
-            print(Fore.GREEN + f"\n✅ Issue '{iss}': {len(all_arts)} artikel unik")
-        except Exception as e:
-            traceback.print_exc()
-            result["error"] = str(e)
-        return result
-
-    def get_trending(self, region: str = DEFAULT_REGION) -> Dict:
-        result = {
-            "mode": "trending", "region": region, "scraped_at": datetime.now().isoformat(),
-            "total_fetched": 0, "articles": [], "success": False, "error": None
-        }
-        print(Fore.CYAN + f"\n🔥 TRENDING NEWS: region={region}")
-        try:
-            raw = fetch_google_news_rss_trending(region)
-            articles = [_normalize_article(a, "google_rss_trending", "trending", i+1) for i, a in enumerate(raw)]
-            result.update({"total_fetched": len(articles), "articles": articles, "success": True})
-            print(Fore.GREEN + f"✅ Trending: {len(articles)} artikel")
-        except Exception as e:
-            result["error"] = str(e)
-        return result
-
-    def save(self, data: Dict, filename: str) -> str:
-        fp = os.path.join(OUTPUT_DIR, filename)
-        with open(fp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2, default=str)
-        print(Fore.GREEN + f"\n💾 Tersimpan: {fp}")
-        return fp
-
-    def run(self):
-        print(Fore.CYAN + "\n" + "="*70)
-        print(Fore.CYAN + "  NEWS SCRAPER V1 — Search by Keyword / Issue")
-        print(Fore.CYAN + "="*70)
-        while True:
-            print(Fore.CYAN + "\n📋 MENU")
-            print("  1. Search by Keyword")
-            print("  2. Search by Issue (expand otomatis)")
-            print("  3. Trending News")
-            print("  4. Exit")
-            choice = input(Fore.WHITE + "\nPilih [1-4]: ").strip()
-            if choice == "1":
-                kw = input("\n🔑 Keyword: ").strip()
-                if not kw:
-                    continue
-                mx = int(input("Max artikel [200]: ").strip() or "200")
-                ft = input("Fetch full text? [y/N]: ").strip().lower() in ("y", "yes")
-                result = self.search_keyword(kw, mx, fetch_full_text=ft)
-                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                self.save(result, f"news_keyword_{ts}.json")
-            elif choice == "2":
-                iss = input("\n📰 Issue/Topik: ").strip()
-                if not iss:
-                    continue
-                mx = int(input("Max artikel [300]: ").strip() or "300")
-                ft = input("Fetch full text? [y/N]: ").strip().lower() in ("y", "yes")
-                result = self.search_issue(iss, mx, fetch_full_text=ft)
-                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                self.save(result, f"news_issue_{ts}.json")
-            elif choice == "3":
-                result = self.get_trending()
-                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                self.save(result, f"news_trending_{ts}.json")
-            elif choice == "4":
-                print(Fore.CYAN + "\n👋 Bye!")
-                break
-            else:
-                print(Fore.RED + "❌ Pilihan tidak valid")
+@app.post("/api/news/search/trending")
+def search_trending(body: TrendingSearchRequest):
+    return _start_job("trending", "trending", body.model_dump())
 
 
 if __name__ == "__main__":
-    scraper = NewsScraperV1(use_playwright=False, fetch_full_text=False)
-    scraper.run()
+    import uvicorn
+    uvicorn.run("main:app", host="0.0.0.0", port=8001, reload=False)

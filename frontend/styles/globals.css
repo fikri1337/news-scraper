@@ -1,0 +1,99 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Orbitron:wght@500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap');
+
+@layer base {
+  html {
+    @apply antialiased scroll-smooth;
+  }
+  body {
+    @apply bg-void text-slate-200 font-sans;
+  }
+  ::selection {
+    @apply bg-neon-cyan/30 text-white;
+  }
+}
+
+@layer components {
+  .glass-panel {
+    @apply relative overflow-hidden rounded-2xl border border-white/[0.08]
+           bg-white/[0.03] backdrop-blur-xl shadow-glass;
+  }
+
+  .glass-panel::before {
+    content: "";
+    @apply pointer-events-none absolute inset-0 rounded-2xl;
+    background: linear-gradient(
+      135deg,
+      rgba(255, 255, 255, 0.06) 0%,
+      transparent 40%,
+      transparent 60%,
+      rgba(0, 240, 255, 0.03) 100%
+    );
+  }
+
+  .neon-border {
+    @apply border border-neon-cyan/20 shadow-neon-sm;
+  }
+
+  .btn-neon {
+    @apply relative overflow-hidden rounded-xl px-6 py-3 font-semibold text-void
+           bg-gradient-to-r from-neon-cyan via-cyan-400 to-neon-purple
+           shadow-neon transition-all duration-300
+           hover:scale-[1.02] hover:shadow-neon active:scale-[0.98]
+           disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:scale-100;
+  }
+
+  .btn-neon::after {
+    content: "";
+    @apply absolute inset-0 opacity-0 transition-opacity duration-300;
+    background: linear-gradient(90deg, transparent, rgba(255,255,255,0.3), transparent);
+    background-size: 200% 100%;
+  }
+
+  .btn-neon:hover:not(:disabled)::after {
+    @apply opacity-100 animate-shimmer;
+  }
+
+  .input-futuristic {
+    @apply w-full rounded-xl border border-white/10 bg-void-100/80 px-4 py-3
+           text-sm text-slate-100 placeholder:text-slate-500
+           outline-none transition-all duration-200
+           focus:border-neon-cyan/50 focus:ring-2 focus:ring-neon-cyan/20
+           font-mono;
+  }
+
+  .select-futuristic {
+    @apply w-full rounded-xl border border-white/10 bg-void-100/80 px-3 py-2.5
+           text-sm text-slate-200 outline-none
+           focus:border-neon-cyan/50 focus:ring-2 focus:ring-neon-cyan/20;
+  }
+
+  .tab-pill {
+    @apply px-4 py-2 rounded-xl text-sm font-medium transition-all duration-200
+           border border-transparent text-slate-400 hover:text-slate-200 hover:bg-white/5;
+  }
+
+  .tab-pill-active {
+    @apply tab-pill text-neon-cyan border-neon-cyan/30 bg-neon-cyan/10 shadow-neon-sm;
+  }
+
+  .status-badge {
+    @apply text-xs px-2.5 py-0.5 rounded-full font-medium border;
+  }
+
+  .grid-bg {
+    background-image:
+      linear-gradient(rgba(0, 240, 255, 0.03) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(0, 240, 255, 0.03) 1px, transparent 1px);
+    background-size: 40px 40px;
+  }
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: #0a0a12; }
+::-webkit-scrollbar-thumb { background: rgba(0, 240, 255, 0.2); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(0, 240, 255, 0.4); }

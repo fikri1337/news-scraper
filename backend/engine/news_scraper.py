@@ -23,20 +23,25 @@ import json
 import time
 import random
 import hashlib
+import base64
 import requests
 import traceback
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import List, Dict, Optional, Tuple
-from urllib.parse import quote, urlencode, urlparse, urljoin
+from urllib.parse import quote, urlencode, urlparse, urljoin, unquote, parse_qs
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from dotenv import load_dotenv
 from colorama import Fore, init
 from playwright.sync_api import sync_playwright, Page, BrowserContext
 
-load_dotenv()
+_ENGINE_ROOT = os.path.dirname(os.path.abspath(__file__))
+_BACKEND_ROOT = os.path.dirname(_ENGINE_ROOT)
+load_dotenv(os.path.join(_BACKEND_ROOT, ".env"))
 init(autoreset=True)
+
+from platforms import SITE_PLATFORMS
 
 # ── CONFIG ─────────────────────────────────────────────────────────────────
 HEADLESS        = os.getenv("HEADLESS", "true").lower() == "true"
@@ -44,12 +49,25 @@ PROXY           = os.getenv("PROXY", "")
 PROFILE_DIR     = os.getenv("NEWS_PROFILE_DIR", "chrome_profile_news")
 NEWSAPI_KEY     = os.getenv("NEWSAPI_KEY", "")
 GNEWS_KEY       = os.getenv("GNEWS_KEY", "")
-SERPAPI_KEY     = os.getenv("SERPAPI_KEY", "")       # https://serpapi.com (gratis 100/bulan)
+_raw_serp_key   = os.getenv("SERPAPI_KEY", "")
+
+
+def _valid_serpapi_key(key: str) -> bool:
+    """SerpAPI key harus string pendek; bukan URL placeholder."""
+    if not key or not str(key).strip():
+        return False
+    k = str(key).strip()
+    if k.startswith("http") or "serpapi.com" in k.lower():
+        return False
+    return len(k) >= 16
+
+
+SERPAPI_KEY     = _raw_serp_key if _valid_serpapi_key(_raw_serp_key) else ""
 DEFAULT_LANG    = os.getenv("NEWS_LANG", "id")
 DEFAULT_REGION  = os.getenv("NEWS_REGION", "ID")
 
-CHROME_PROFILE  = os.path.join(os.getcwd(), PROFILE_DIR)
-OUTPUT_DIR      = "output"
+CHROME_PROFILE  = os.path.join(_BACKEND_ROOT, PROFILE_DIR)
+OUTPUT_DIR      = os.path.join(_BACKEND_ROOT, "output")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(CHROME_PROFILE, exist_ok=True)
 
@@ -63,6 +81,8 @@ HEADERS = {
     "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
     "Accept-Encoding": "gzip, deflate, br",
 }
+# Tanpa "br" — requests tidak decode Brotli tanpa paket tambahan
+HTML_HEADERS = {**HEADERS, "Accept-Encoding": "gzip, deflate"}
 
 GNEWS_RSS_BASE    = "https://news.google.com/rss/search"
 BING_NEWS_BASE    = "https://www.bing.com/news/search"
@@ -462,7 +482,8 @@ def fetch_wayback_machine(
     # ── Build CDX query ───────────────────────────────────────────────────
     # Kalau ada domain filter (misal site:instagram.com), pakai matchType=domain
     if domain_filter:
-        search_url = domain_filter.strip().lstrip("site:").strip()
+        df = domain_filter.strip()
+        search_url = df[5:].strip() if df.lower().startswith("site:") else df
         params = {
             "url":         f"*.{search_url}/*",
             "matchType":   "domain",
@@ -762,14 +783,71 @@ def fetch_dork_via_serpapi(dork: str, max_results: int = 100, api_key: str = SER
         return []
 
 
-def fetch_dork_via_playwright(dork: str, max_results: int = 50) -> List[Dict]:
+VALID_SEARCH_ENGINES = frozenset({"google", "bing", "duckduckgo"})
+DEFAULT_SEARCH_ENGINES = ["google", "bing", "duckduckgo"]
+MAX_AUTO_PAGES = 50  # batas aman — pagination otomatis berhenti sebelum ini
+RESULTS_PER_PAGE = 10
+
+_GOOGLE_EXTRACT_JS = """() => {
+    const items = [];
+    const cards = document.querySelectorAll('div.g, div[data-hveid]');
+    for (const card of cards) {
+        try {
+            const titleEl   = card.querySelector('h3');
+            const linkEl    = card.querySelector('a[href]');
+            const snippetEl = card.querySelector('.VwiC3b, span[data-ved], .lEBKkf');
+            const dateEl    = card.querySelector('.LEwnzc, span[class*="date"]');
+            const title   = titleEl   ? titleEl.textContent.trim()   : '';
+            const link    = linkEl    ? linkEl.getAttribute('href')   : '';
+            const snippet = snippetEl ? snippetEl.textContent.trim() : '';
+            const date    = dateEl    ? dateEl.textContent.trim()    : '';
+            if (title && link && link.startsWith('http') && !link.includes('google.com/search')) {
+                items.push({title, link, snippet, date});
+            }
+        } catch(e) {}
+    }
+    return items;
+}"""
+
+
+def _append_google_results(
+    raw: List[Dict], query: str, seen: set, articles: List[Dict], max_results: int,
+) -> None:
+    for r in raw:
+        u = r.get("link", "")
+        t = r.get("title", "")
+        if not u or not t:
+            continue
+        aid = _article_id(u, t)
+        if aid in seen:
+            continue
+        seen.add(aid)
+        articles.append({
+            "title":       _clean_text(t),
+            "url":         u,
+            "description": _clean_text(r.get("snippet", ""))[:500],
+            "source":      urlparse(u).netloc,
+            "publishedAt": r.get("date", ""),
+            "dork_query":  query,
+        })
+        if len(articles) >= max_results:
+            break
+
+
+def fetch_google_via_chrome(
+    query: str,
+    max_results: int = 50,
+    is_dork: bool = True,
+) -> List[Dict]:
     """
-    Google Dorking via Playwright browser — fallback kalau tidak ada SerpAPI key.
-    Lebih lambat tapi gratis dan tidak ada batasan.
-    Support: site:, "quoted", @username, dan kombinasi apapun.
+    Google search via Chrome — pagination OTOMATIS sampai max_results
+    atau tidak ada hasil baru lagi.
     """
-    print(Fore.CYAN + f"\n🎯 [Playwright Dork] '{dork[:60]}'...")
-    articles = []
+    mode_label = "Dork" if is_dork else "Search"
+    print(Fore.CYAN + f"\n🌐 [Chrome {mode_label}] '{query[:60]}'... (auto pagination → max {max_results})")
+    articles: List[Dict] = []
+    seen: set = set()
+    page_num = 0
 
     pw = None
     ctx = None
@@ -790,7 +868,7 @@ def fetch_dork_via_playwright(dork: str, max_results: int = 50) -> List[Dict]:
             args.append(f"--proxy-server={PROXY}")
 
         ctx = pw.chromium.launch_persistent_context(
-            os.path.join(CHROME_PROFILE, "dork_profile"),
+            os.path.join(CHROME_PROFILE, "chrome_dork" if is_dork else "chrome_web"),
             headless=HEADLESS,
             args=args,
             user_agent=UA,
@@ -801,7 +879,7 @@ def fetch_dork_via_playwright(dork: str, max_results: int = 50) -> List[Dict]:
         ctx.on("page", lambda p: p.add_init_script(stealth))
 
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        # Block berat tapi izinkan semua yang penting untuk Google
+
         def smart_block(route):
             rt  = route.request.resource_type
             url = route.request.url
@@ -811,149 +889,321 @@ def fetch_dork_via_playwright(dork: str, max_results: int = 50) -> List[Dict]:
                 route.continue_()
         page.route("**/*", smart_block)
 
-        # Navigasi ke Google dengan dork query
-        encoded = quote(dork)
-        search_url = f"https://www.google.com/search?q={encoded}&num={min(max_results, 100)}&hl={DEFAULT_LANG}&gl={DEFAULT_REGION.lower()}"
-        print(Fore.YELLOW + f"   🌍 {search_url[:100]}...")
-        page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
-        time.sleep(random.uniform(3, 5))
+        encoded = quote(query)
+        while len(articles) < max_results and page_num < MAX_AUTO_PAGES:
+            start = page_num * RESULTS_PER_PAGE
+            search_url = (
+                f"https://www.google.com/search?q={encoded}"
+                f"&num={RESULTS_PER_PAGE}&start={start}"
+                f"&hl={DEFAULT_LANG}&gl={DEFAULT_REGION.lower()}"
+            )
+            print(Fore.YELLOW + f"   📄 Auto hal {page_num + 1}: start={start} (total: {len(articles)}/{max_results})")
+            page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
+            time.sleep(random.uniform(2.5, 4.5))
+            for _ in range(2):
+                page.keyboard.press("End")
+                time.sleep(random.uniform(0.8, 1.5))
 
-        # Scroll untuk load lebih banyak
-        for _ in range(3):
-            page.keyboard.press("End")
-            time.sleep(random.uniform(1, 2))
-
-        # Extract hasil pencarian Google
-        results = page.evaluate("""() => {
-            const items = [];
-            // Google Search result cards — selector yang paling stabil
-            const cards = document.querySelectorAll('div.g, div[data-hveid]');
-            for (const card of cards) {
-                try {
-                    const titleEl   = card.querySelector('h3');
-                    const linkEl    = card.querySelector('a[href]');
-                    const snippetEl = card.querySelector('.VwiC3b, span[data-ved], .lEBKkf');
-                    const dateEl    = card.querySelector('.LEwnzc, span[class*="date"]');
-
-                    const title   = titleEl   ? titleEl.textContent.trim()   : '';
-                    const link    = linkEl    ? linkEl.getAttribute('href')   : '';
-                    const snippet = snippetEl ? snippetEl.textContent.trim() : '';
-                    const date    = dateEl    ? dateEl.textContent.trim()    : '';
-
-                    if (title && link && link.startsWith('http') && !link.includes('google.com/search')) {
-                        items.push({title, link, snippet, date});
-                    }
-                } catch(e) {}
-            }
-            return items;
-        }""")
-
-        seen = set()
-        for r in results:
-            u = r.get("link", "")
-            t = r.get("title", "")
-            if not u or not t:
-                continue
-            aid = _article_id(u, t)
-            if aid in seen:
-                continue
-            seen.add(aid)
-            articles.append({
-                "title":       _clean_text(t),
-                "url":         u,
-                "description": _clean_text(r.get("snippet", ""))[:500],
-                "source":      urlparse(u).netloc,
-                "publishedAt": r.get("date", ""),
-                "dork_query":  dork,
-            })
-            if len(articles) >= max_results:
+            before = len(articles)
+            results = page.evaluate(_GOOGLE_EXTRACT_JS)
+            _append_google_results(results, query, seen, articles, max_results)
+            added = len(articles) - before
+            print(Fore.CYAN + f"      +{added} hasil baru")
+            if added == 0:
+                print(Fore.YELLOW + f"      ⏹ Halaman kosong — stop pagination")
                 break
-
-        # Coba ambil halaman 2 kalau masih kurang
-        if len(articles) < max_results:
-            try:
-                next_btn = page.locator("a#pnnext, a[aria-label='Next page']")
-                if next_btn.count() > 0:
-                    next_btn.first.click()
-                    time.sleep(random.uniform(2, 4))
-                    more = page.evaluate("""() => {
-                        const items = [];
-                        const cards = document.querySelectorAll('div.g, div[data-hveid]');
-                        for (const card of cards) {
-                            try {
-                                const titleEl   = card.querySelector('h3');
-                                const linkEl    = card.querySelector('a[href]');
-                                const snippetEl = card.querySelector('.VwiC3b, .lEBKkf');
-                                const title  = titleEl ? titleEl.textContent.trim() : '';
-                                const link   = linkEl  ? linkEl.getAttribute('href') : '';
-                                const snippet = snippetEl ? snippetEl.textContent.trim() : '';
-                                if (title && link && link.startsWith('http') && !link.includes('google.com/search'))
-                                    items.push({title, link, snippet});
-                            } catch(e) {}
-                        }
-                        return items;
-                    }""")
-                    for r in more:
-                        u = r.get("link", "")
-                        t = r.get("title", "")
-                        if not u or not t: continue
-                        aid = _article_id(u, t)
-                        if aid in seen: continue
-                        seen.add(aid)
-                        articles.append({
-                            "title":       _clean_text(t),
-                            "url":         u,
-                            "description": _clean_text(r.get("snippet", ""))[:500],
-                            "source":      urlparse(u).netloc,
-                            "publishedAt": "",
-                            "dork_query":  dork,
-                        })
-                        if len(articles) >= max_results: break
-            except Exception:
-                pass
+            page_num += 1
+            if len(articles) < max_results:
+                time.sleep(random.uniform(1.5, 3.0))
 
     except Exception as e:
-        print(Fore.RED + f"   ❌ Playwright Dork error: {e}")
+        print(Fore.RED + f"   ❌ Chrome {mode_label} error: {e}")
     finally:
         try:
             if ctx: ctx.close()
             if pw:  pw.stop()
         except Exception: pass
 
-    print(Fore.GREEN + f"   ✅ Playwright Dork: {len(articles)} hasil")
+    print(Fore.GREEN + f"   ✅ Chrome {mode_label}: {len(articles)} hasil ({page_num} hal)")
     return articles
 
 
-def fetch_dork(dork: str, max_results: int = 100) -> List[Dict]:
-    """
-    Smart dork fetch — pakai SerpAPI kalau ada key, fallback ke Playwright.
-    Selalu juga coba Wayback Machine kalau ada site: operator.
-    """
-    all_results = []
+fetch_dork_via_playwright = lambda q, n=50: fetch_google_via_chrome(q, n, is_dork=True)
 
-    # ── SerpAPI / Playwright untuk live results ──────────────────────────
-    if SERPAPI_KEY:
-        all_results = fetch_dork_via_serpapi(dork, max_results, SERPAPI_KEY)
-    else:
-        all_results = fetch_dork_via_playwright(dork, max_results)
 
-    # ── Wayback Machine untuk archived results ───────────────────────────
-    parsed = parse_dork_query(dork)
-    if parsed["site"]:
-        print(Fore.CYAN + f"   🕰️  Tambah Wayback untuk site:{parsed['site']}...")
-        # Build keyword dari quoted strings + plain terms
-        kw_parts = parsed["quoted"] + parsed["plain"]
-        kw = " ".join(kw_parts) if kw_parts else ""
-        archived = fetch_wayback_machine(
-            query=kw,
-            max_results=max_results // 2,
-            domain_filter=parsed["site"],
+def _resolve_redirect_url(href: str) -> str:
+    """Unwrap redirect links (Bing, DuckDuckGo, dll) ke URL asli."""
+    if not href:
+        return ""
+    href = href.replace("&amp;", "&")
+    if href.startswith("//"):
+        href = "https:" + href
+    if "duckduckgo.com/l/" in href:
+        qs = parse_qs(urlparse(href).query)
+        if "uddg" in qs:
+            return unquote(qs["uddg"][0])
+    if "bing.com/ck/a" in href:
+        m = re.search(r"[?&]u=([^&]+)", href)
+        if m:
+            try:
+                raw = m.group(1)
+                if raw.startswith("a1"):
+                    raw = raw[2:]
+                padded = raw + "=" * (-len(raw) % 4)
+                decoded = base64.urlsafe_b64decode(padded).decode("utf-8", errors="ignore")
+                if decoded.startswith("http"):
+                    return decoded
+            except Exception:
+                pass
+    return href
+
+
+def _search_result_article(
+    title: str, url: str, snippet: str, query: str, engine: str, is_dork: bool,
+) -> Optional[Dict]:
+    url = _resolve_redirect_url(url)
+    if not url.startswith("http") or "bing.com/ck/a" in url:
+        return None
+    mode = "dork" if is_dork else "web"
+    return {
+        "title":         _clean_text(title),
+        "url":           url,
+        "description":   _clean_text(snippet)[:500],
+        "source":        urlparse(url).netloc,
+        "publishedAt":   "",
+        "dork_query":    query,
+        "source_type":   f"{mode}_{engine}",
+        "search_engine": engine,
+        "search_mode":   mode,
+    }
+
+
+def fetch_via_bing(
+    query: str, max_results: int = 50, is_dork: bool = False,
+) -> List[Dict]:
+    """Web search via Bing HTML — pagination otomatis."""
+    articles: List[Dict] = []
+    label = "Dork" if is_dork else "Search"
+    print(Fore.CYAN + f"   🔍 Bing {label}: {query[:80]}... (auto pagination → max {max_results})")
+    page_num = 0
+    try:
+        while len(articles) < max_results and page_num < MAX_AUTO_PAGES:
+            first = page_num * RESULTS_PER_PAGE + 1
+            url = (
+                f"https://www.bing.com/search?q={quote(query)}"
+                f"&count={RESULTS_PER_PAGE}&first={first}"
+            )
+            print(Fore.CYAN + f"      📄 Auto hal {page_num + 1}: first={first} ({len(articles)}/{max_results})")
+            resp = requests.get(
+                url,
+                headers={**HTML_HEADERS, "Referer": "https://www.bing.com/"},
+                timeout=25,
+            )
+            resp.raise_for_status()
+            html = resp.text
+            before = len(articles)
+            blocks = re.findall(
+                r'<li[^>]*class="[^"]*b_algo[^"]*"[^>]*>(.*?)</li>',
+                html, re.S | re.I,
+            )
+            for block in blocks:
+                m = re.search(
+                    r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+                    block, re.S | re.I,
+                )
+                if not m:
+                    continue
+                link, title_raw = m.group(1), m.group(2)
+                m_snip = re.search(r'class="b_lineclamp[^"]*"[^>]*>(.*?)</', block, re.S | re.I)
+                if not m_snip:
+                    m_snip = re.search(r'<p[^>]*>(.*?)</p>', block, re.S | re.I)
+                snippet = m_snip.group(1) if m_snip else ""
+                item = _search_result_article(title_raw, link, snippet, query, "bing", is_dork)
+                if item:
+                    articles.append(item)
+                if len(articles) >= max_results:
+                    break
+            if len(articles) == before:
+                print(Fore.YELLOW + f"      ⏹ Halaman kosong — stop pagination")
+                break
+            page_num += 1
+            time.sleep(random.uniform(0.8, 1.5))
+    except Exception as e:
+        print(Fore.RED + f"   ❌ Bing {label} error: {e}")
+    print(Fore.GREEN + f"   ✅ Bing {label}: {len(articles)} hasil")
+    return articles
+
+
+def fetch_via_duckduckgo(
+    query: str, max_results: int = 50, is_dork: bool = False,
+) -> List[Dict]:
+    """Web search via DuckDuckGo HTML — pagination otomatis."""
+    articles: List[Dict] = []
+    label = "Dork" if is_dork else "Search"
+    print(Fore.CYAN + f"   🔍 DuckDuckGo {label}: {query[:80]}... (auto pagination → max {max_results})")
+    s_offset = ""
+    page_num = 0
+    try:
+        while len(articles) < max_results and page_num < MAX_AUTO_PAGES:
+            data: Dict[str, str] = {"q": query, "b": "", "kl": "wt-wt"}
+            if s_offset:
+                data["s"] = s_offset
+            print(Fore.CYAN + f"      📄 Auto hal {page_num + 1}: s={s_offset or '0'} ({len(articles)}/{max_results})")
+            resp = requests.post(
+                "https://html.duckduckgo.com/html/",
+                data=data,
+                headers={**HTML_HEADERS, "Referer": "https://html.duckduckgo.com/"},
+                timeout=25,
+            )
+            resp.raise_for_status()
+            html = resp.text
+            before = len(articles)
+            for m in re.finditer(
+                r'<a rel="nofollow" class="result__a" href="([^"]+)"[^>]*>(.*?)</a>',
+                html, re.S | re.I,
+            ):
+                link, title_raw = m.group(1), m.group(2)
+                snippet = ""
+                snip_m = re.search(
+                    r'class="result__snippet"[^>]*>(.*?)</',
+                    html[m.end():m.end() + 600], re.S | re.I,
+                )
+                if snip_m:
+                    snippet = snip_m.group(1)
+                item = _search_result_article(title_raw, link, snippet, query, "duckduckgo", is_dork)
+                if item:
+                    articles.append(item)
+                if len(articles) >= max_results:
+                    break
+            if len(articles) == before:
+                print(Fore.YELLOW + f"      ⏹ Halaman kosong — stop pagination")
+                break
+            nxt_vals = re.findall(r'name="s"\s+value="(\d+)"', html)
+            nxt_val = nxt_vals[-1] if nxt_vals else None
+            if not nxt_val or nxt_val == s_offset:
+                break
+            s_offset = nxt_val
+            page_num += 1
+            time.sleep(random.uniform(0.8, 1.5))
+    except Exception as e:
+        print(Fore.RED + f"   ❌ DuckDuckGo {label} error: {e}")
+    print(Fore.GREEN + f"   ✅ DuckDuckGo {label}: {len(articles)} hasil")
+    return articles
+
+
+# Alias backward-compat
+fetch_dork_via_bing = fetch_via_bing
+fetch_dork_via_duckduckgo = lambda q, n=50: fetch_via_duckduckgo(q, n, is_dork=True)
+
+
+def _fetch_google_search(
+    query: str, max_results: int, is_dork: bool = True,
+) -> List[Dict]:
+    """Google via Chrome — dork atau keyword biasa (selalu Playwright)."""
+    articles = fetch_google_via_chrome(query, max_results, is_dork=is_dork)
+    mode = "dork" if is_dork else "web"
+    for a in articles:
+        a["source_type"] = f"{mode}_google"
+        a["search_engine"] = "google"
+        a["search_mode"] = mode
+    return articles
+
+
+_fetch_google_dork = lambda q, n: _fetch_google_search(q, n, is_dork=True)
+
+
+def fetch_multi_engine(
+    dork_query: str,
+    regular_query: str,
+    max_results: int = 100,
+    engines: Optional[List[str]] = None,
+    dork_engines: Optional[List[str]] = None,
+    include_wayback: bool = True,
+    chrome_dork: Optional[bool] = None,
+    chrome_keyword: Optional[bool] = None,
+) -> List[Dict]:
+    """
+    Dua sistem Google Chrome (Playwright) — paralel, profil terpisah:
+      1. chrome_dork   → site:platform + keyword  (Playwright)
+      2. chrome_web    → keyword saja, tanpa site: (Playwright)
+
+    Bing/DDG hanya keyword biasa (requests HTML).
+    """
+    engines = engines or DEFAULT_SEARCH_ENGINES
+    engines = [e.lower() for e in engines if e.lower() in VALID_SEARCH_ENGINES]
+    if not engines:
+        engines = ["google"]
+
+    google_on = "google" in engines
+    has_site_dork = bool(dork_query.strip()) and "site:" in dork_query
+    has_keywords = bool(regular_query.strip())
+
+    # Default: dork aktif kalau ada site:, keyword aktif kalau ada keyword
+    run_dork = chrome_dork if chrome_dork is not None else (
+        google_on and has_site_dork and (
+            not dork_engines or "google" in {e.lower() for e in dork_engines}
         )
-        all_results.extend(archived)
+    )
+    run_keyword = chrome_keyword if chrome_keyword is not None else (google_on and has_keywords)
 
-    # Dedup
-    seen    = set()
-    unique  = []
+    tasks: List[Tuple[str, str, bool, str]] = []
+
+    if run_keyword:
+        tasks.append(("google", regular_query.strip(), False, "chrome_keyword"))
+
+    if run_dork:
+        tasks.append(("google", dork_query.strip(), True, "chrome_dork"))
+
+    for eng in ("bing", "duckduckgo"):
+        if eng in engines and has_keywords:
+            tasks.append((eng, regular_query.strip(), False, eng))
+
+    if not tasks:
+        return []
+
+    max_per = max(max_results // len(tasks), 10)
+    all_results: List[Dict] = []
+
+    def _run_task(eng: str, q: str, is_dork: bool) -> List[Dict]:
+        if eng == "google":
+            return _fetch_google_search(q, max_per, is_dork)
+        if eng == "bing":
+            return fetch_via_bing(q, max_per, is_dork)
+        return fetch_via_duckduckgo(q, max_per, is_dork)
+
+    print(Fore.CYAN + f"   🌐 Chrome: dork={'ON' if run_dork else 'off'} | keyword={'ON' if run_keyword else 'off'} | auto pagination")
+    for eng, q, is_dork, key in tasks:
+        mode = "dork" if is_dork else "keyword"
+        print(Fore.CYAN + f"      · {key}: {mode} → {q[:70]}...")
+
+    with ThreadPoolExecutor(max_workers=min(len(tasks), 4)) as ex:
+        futs = {
+            ex.submit(_run_task, eng, q, is_dork): key
+            for eng, q, is_dork, key in tasks
+        }
+        for fut in as_completed(futs):
+            key = futs[fut]
+            try:
+                arts = fut.result(timeout=600) or []
+                all_results.extend(arts)
+            except Exception as e:
+                print(Fore.RED + f"   ❌ Task {key} error: {e}")
+
+    if include_wayback and run_dork:
+        parsed = parse_dork_query(dork_query)
+        if parsed["site"]:
+            print(Fore.CYAN + f"   🕰️  Tambah Wayback untuk site:{parsed['site']}...")
+            kw_parts = parsed["quoted"] + parsed["plain"]
+            kw = " ".join(kw_parts) if kw_parts else ""
+            archived = fetch_wayback_machine(
+                query=kw,
+                max_results=max_results // 2,
+                domain_filter=parsed["site"],
+            )
+            all_results.extend(archived)
+
+    seen: set = set()
+    unique: List[Dict] = []
     for a in all_results:
         aid = _article_id(a.get("url", ""), a.get("title", ""))
         if aid not in seen:
@@ -961,6 +1211,60 @@ def fetch_dork(dork: str, max_results: int = 100) -> List[Dict]:
             unique.append(a)
 
     return unique[:max_results]
+
+
+def fetch_dork(
+    dork: str,
+    max_results: int = 100,
+    engines: Optional[List[str]] = None,
+    dork_engines: Optional[List[str]] = None,
+    include_wayback: bool = True,
+) -> List[Dict]:
+    """Backward-compat wrapper — semua engine dork jika dork_engines tidak diisi."""
+    de = dork_engines if dork_engines is not None else engines
+    return fetch_multi_engine(
+        dork_query=dork,
+        regular_query=dork,
+        max_results=max_results,
+        engines=engines,
+        dork_engines=de,
+        include_wayback=include_wayback,
+    )
+
+
+# ============================================================================
+# DORK BUILDER — gabung platform + keyword (semua AND)
+# ============================================================================
+
+
+def format_dork_term(keyword: str) -> str:
+    """Quote keyword agar Google treat sebagai AND (exact/phrase)."""
+    clean = (keyword or "").strip().replace('"', "")
+    if not clean:
+        return ""
+    return f'"{clean}"'
+
+
+def build_dork_query(platform: str, keywords: List[str]) -> str:
+    """
+    Bangun dork: site:domain "kw1" "kw2" ...
+    Semua keyword di-AND (bukan OR).
+    """
+    domain = SITE_PLATFORMS.get(platform, "")
+    if not domain:
+        return ""
+    parts = [f"site:{domain}"]
+    for kw in keywords:
+        term = format_dork_term(kw)
+        if term:
+            parts.append(term)
+    return " ".join(parts)
+
+
+def build_regular_query(keywords: List[str]) -> str:
+    """Keyword biasa (quoted AND) tanpa site: — untuk search web umum."""
+    terms = [format_dork_term(k) for k in keywords if k and k.strip()]
+    return " ".join(terms)
 
 
 # ============================================================================
@@ -1047,7 +1351,7 @@ def batch_extract_full_text(
 ) -> List[Dict]:
     """
     Extract full text untuk semua artikel yang belum punya teks.
-    Default max_articles=999999 artinya semua artikel diproses.
+    Instagram/TikTok diproses dengan cookies via social_extractor.
     """
     to_process = [
         a for a in articles[:max_articles]
@@ -1057,6 +1361,7 @@ def batch_extract_full_text(
         print(Fore.CYAN + "   ✅ Semua artikel sudah punya full text")
         return articles
 
+    social_ext = None
     print(Fore.CYAN + f"\n📖 Auto extract full text: {len(to_process)} artikel...")
     success = 0
     for i, art in enumerate(to_process, 1):
@@ -1065,10 +1370,27 @@ def batch_extract_full_text(
         cache_url   = art.get("cache_url", "")
         if not url and not archive_url and not cache_url:
             continue
-        text, method = extract_full_text(url, archive_url, cache_url)
+
+        text, method = "", "failed"
+        try:
+            from social_extractor import is_social_url, get_social_extractor
+            if is_social_url(url):
+                if social_ext is None:
+                    social_ext = get_social_extractor()
+                text, method, meta = social_ext.extract(url)
+                if meta.get("author") and not art.get("author"):
+                    art["author"] = meta["author"]
+                if meta.get("title") and (not art.get("title") or len(art.get("title", "")) < 5):
+                    art["title"] = meta["title"]
+        except ImportError:
+            pass
+
+        if not text:
+            text, method = extract_full_text(url, archive_url, cache_url)
+
         if text:
-            art["full_text"]     = text
-            art["full_text_len"] = len(text)
+            art["full_text"]      = text
+            art["full_text_len"]  = len(text)
             art["extract_method"] = method
             success += 1
             if i % 10 == 0 or i == len(to_process):
@@ -1109,6 +1431,11 @@ class NewsScraperV2:
     def close(self):
         if self._playwright_scraper:
             self._playwright_scraper.close()
+        try:
+            from social_extractor import close_social_extractor
+            close_social_extractor()
+        except ImportError:
+            pass
 
     def _get_playwright(self) -> GoogleNewsPlaywright:
         if not self._playwright_scraper:
@@ -1269,6 +1596,8 @@ class NewsScraperV2:
         max_articles: int   = 100,
         fetch_full_text: Optional[bool] = None,
         include_wayback: bool = True,
+        search_engines: Optional[List[str]] = None,
+        dork_engines: Optional[List[str]] = None,
     ) -> Dict:
         """
         Search menggunakan Google dork query.
@@ -1301,8 +1630,24 @@ class NewsScraperV2:
         print(Fore.CYAN + f"   Parsed: {result['dork_parsed']}")
         print(Fore.CYAN + "="*70)
         try:
-            raw_articles  = fetch_dork(d, max_articles)
-            sources_used  = list(set(a.get("source_type", "dork") for a in raw_articles))
+            engines = search_engines or DEFAULT_SEARCH_ENGINES
+            de = dork_engines if dork_engines is not None else engines
+            raw_articles = fetch_dork(
+                d, max_articles,
+                engines=engines,
+                dork_engines=de,
+                include_wayback=include_wayback,
+            )
+            sources_used = list(dict.fromkeys(
+                a.get("source_type", "dork")
+                for a in raw_articles
+                if a.get("source_type")
+            ))
+            if not sources_used:
+                sources_used = [f"dork_{e}" for e in engines if e in VALID_SEARCH_ENGINES]
+            parsed = result["dork_parsed"]
+            if include_wayback and parsed.get("site") and "wayback" not in sources_used:
+                sources_used.append("wayback")
 
             # Normalize
             normalized = []
@@ -1326,6 +1671,185 @@ class NewsScraperV2:
         except Exception as e:
             traceback.print_exc()
             result["error"] = str(e)
+        return result
+
+    # ── PUBLIC: search_builder ────────────────────────────────────────────
+    def search_builder(
+        self,
+        platforms: List[str],
+        keywords: List[str],
+        max_articles: int = 100,
+        fetch_full_text: Optional[bool] = None,
+        include_wayback: bool = True,
+        use_playwright: bool = False,
+        search_engines: Optional[List[str]] = None,
+        dork_engines: Optional[List[str]] = None,
+        chrome_dork: Optional[bool] = None,
+        chrome_keyword: Optional[bool] = None,
+    ) -> Dict:
+        """
+        Unified search dari builder UI.
+        - Keyword: unlimited, semua di-AND (quoted)
+        - Platform: Chrome dork (site:) + Chrome keyword (paralel, 2 profil)
+        - Bing/DDG: keyword saja
+        """
+        fetch_ft = self.fetch_full_text if fetch_full_text is None else fetch_full_text
+        kws = [k.strip() for k in keywords if k and k.strip()]
+        plats = list(dict.fromkeys(p for p in platforms if p in SITE_PLATFORMS))
+
+        display_query = ""
+        sub_queries: List[str] = []
+
+        result: Dict = {
+            "mode":          "builder",
+            "query":           "",
+            "sub_queries":     [],
+            "scraped_at":      datetime.now().isoformat(),
+            "total_fetched":   0,
+            "sources_used":    [],
+            "articles":        [],
+            "success":         False,
+            "error":           None,
+        }
+
+        if not kws and not plats:
+            result["error"] = "Tambahkan minimal satu platform atau keyword"
+            return result
+
+        engines = search_engines or DEFAULT_SEARCH_ENGINES
+        dork_eng = dork_engines if dork_engines is not None else (["google"] if plats else [])
+        regular_q = build_regular_query(kws)
+
+        print(Fore.CYAN + "\n" + "=" * 70)
+        print(Fore.CYAN + f"🔧 SEARCH BUILDER  platforms={plats}  keywords={kws}")
+        print(Fore.CYAN + f"   engines={engines}  pagination=auto (max {max_articles})")
+        if regular_q:
+            print(Fore.CYAN + f"   keyword_query={regular_q}")
+        print(Fore.CYAN + "=" * 70)
+
+        try:
+            if plats:
+                max_per = max(max_articles // len(plats), 15)
+                seen: set = set()
+                all_arts: List[Dict] = []
+                sources_used: List[str] = []
+
+                for plat in plats:
+                    dork_q = build_dork_query(plat, kws)
+                    if not dork_q:
+                        continue
+                    sub_queries.append(f"[chrome-dork] {dork_q}")
+                    if regular_q:
+                        sub_queries.append(f"[chrome-keyword] {regular_q}")
+                    print(Fore.YELLOW + f"\n   → [{plat}] dork={dork_q}  keyword={regular_q or '(kosong)'}")
+
+                    raw_articles = fetch_multi_engine(
+                        dork_query=dork_q,
+                        regular_query=regular_q,
+                        max_results=max_per,
+                        engines=engines,
+                        dork_engines=dork_eng,
+                        include_wayback=include_wayback,
+                        chrome_dork=chrome_dork,
+                        chrome_keyword=chrome_keyword,
+                    )
+                    for st in dict.fromkeys(
+                        a.get("source_type") for a in raw_articles if a.get("source_type")
+                    ):
+                        if st and st not in sources_used:
+                            sources_used.append(st)
+                    if include_wayback and "wayback" not in sources_used:
+                        parsed = parse_dork_query(dork_q)
+                        if parsed.get("site"):
+                            sources_used.append("wayback")
+
+                    for raw in raw_articles:
+                        st = raw.get("source_type", "web")
+                        norm = _normalize_article(raw, st, raw.get("dork_query", dork_q), 0)
+                        aid = norm["article_id"]
+                        if aid in seen:
+                            continue
+                        seen.add(aid)
+                        norm["sub_query"] = raw.get("dork_query", dork_q)
+                        norm["platform"] = plat
+                        all_arts.append(norm)
+
+                all_arts.sort(key=lambda x: x.get("publish_ts") or 0, reverse=True)
+                all_arts = all_arts[:max_articles]
+                for i, a in enumerate(all_arts, 1):
+                    a["rank"] = i
+
+                if fetch_ft:
+                    all_arts = batch_extract_full_text(all_arts)
+                if include_wayback:
+                    all_arts = enrich_with_cache(all_arts, max_enrich=min(30, len(all_arts)))
+
+                display_query = " AND ".join(sub_queries)
+                result.update({
+                    "query":         display_query,
+                    "sub_queries":   sub_queries,
+                    "total_fetched": len(all_arts),
+                    "sources_used":  sources_used,
+                    "articles":      all_arts,
+                    "success":       True,
+                })
+                print(Fore.GREEN + f"\n✅ Builder: {len(all_arts)} hasil dari {len(plats)} platform")
+            else:
+                # Tanpa platform → web search multi-engine (keyword biasa)
+                web_q = regular_q or " ".join(kws)
+                sub_queries = [f"[web] {web_q}"]
+                display_query = web_q
+                seen: set = set()
+                all_arts: List[Dict] = []
+                sources_used: List[str] = []
+
+                raw_articles = fetch_multi_engine(
+                    dork_query=web_q,
+                    regular_query=web_q,
+                    max_results=max_articles,
+                    engines=engines,
+                    dork_engines=[],
+                    include_wayback=False,
+                    chrome_dork=False,
+                    chrome_keyword=chrome_keyword,
+                )
+                for st in dict.fromkeys(
+                    a.get("source_type") for a in raw_articles if a.get("source_type")
+                ):
+                    if st and st not in sources_used:
+                        sources_used.append(st)
+                for raw in raw_articles:
+                    st = raw.get("source_type", "web")
+                    norm = _normalize_article(raw, st, web_q, 0)
+                    aid = norm["article_id"]
+                    if aid in seen:
+                        continue
+                    seen.add(aid)
+                    norm["sub_query"] = web_q
+                    all_arts.append(norm)
+
+                all_arts.sort(key=lambda x: x.get("publish_ts") or 0, reverse=True)
+                all_arts = all_arts[:max_articles]
+                for i, a in enumerate(all_arts, 1):
+                    a["rank"] = i
+
+                if fetch_ft:
+                    all_arts = batch_extract_full_text(all_arts)
+
+                result.update({
+                    "query":         display_query,
+                    "sub_queries":   sub_queries,
+                    "total_fetched": len(all_arts),
+                    "sources_used":  sources_used,
+                    "articles":      all_arts,
+                    "success":       len(all_arts) > 0,
+                })
+                print(Fore.GREEN + f"\n✅ Builder web search: {len(all_arts)} hasil")
+
+        except Exception as e:
+            traceback.print_exc()
+            result["error"] = str(e)
+
         return result
 
     # ── PUBLIC: get_trending ──────────────────────────────────────────────
@@ -1383,6 +1907,7 @@ class NewsScraperV2:
             elif choice == "3":
                 print(Fore.CYAN + "\nContoh dork:")
                 print('  site:instagram.com "@username" "keyword"')
+                print('  site:tiktok.com "@username" "keyword"')
                 print('  site:detik.com "korupsi" 2024')
                 print('  "nama orang" "jabatan" site:kompas.com')
                 dork = input("\n🎯 Dork query: ").strip()

@@ -1,9 +1,17 @@
-// pages/news-search.tsx
-// Halaman search berita — form keyword / issue + job list
-
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { useRouter } from "next/router";
 import Link from "next/link";
+import DashboardLayout from "../components/DashboardLayout";
+import {
+  QueryChip,
+  PlatformType,
+  PLATFORM_SITES,
+  buildQueriesFromChips,
+  canSearch,
+  newChipId,
+  isPlatformType,
+} from "../lib/queryBuilder";
+import { PLATFORMS, PLATFORM_GROUPS } from "../lib/platforms";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8001";
 
@@ -19,42 +27,51 @@ interface Job {
   error: string | null;
 }
 
-const STATUS_COLORS: Record<string, string> = {
-  pending:   "bg-yellow-100 text-yellow-800",
-  running:   "bg-blue-100 text-blue-800",
-  completed: "bg-green-100 text-green-800",
-  cancelled: "bg-gray-100 text-gray-700",
-  error:     "bg-red-100 text-red-800",
+const STATUS_STYLE: Record<string, string> = {
+  pending:   "border-amber-500/30 bg-amber-500/10 text-amber-400",
+  running:   "border-neon-cyan/30 bg-neon-cyan/10 text-neon-cyan",
+  completed: "border-emerald-500/30 bg-emerald-500/10 text-emerald-400",
+  cancelled: "border-slate-500/30 bg-slate-500/10 text-slate-400",
+  error:     "border-red-500/30 bg-red-500/10 text-red-400",
 };
 
 const STATUS_LABELS: Record<string, string> = {
-  pending:   "Menunggu",
-  running:   "Sedang berjalan...",
-  completed: "Selesai",
-  cancelled: "Dibatalkan",
-  error:     "Error",
+  pending: "Menunggu", running: "Running", completed: "Selesai",
+  cancelled: "Batal", error: "Error",
 };
 
-export default function NewsSearchPage() {
-  const router  = useRouter();
-  const [tab,   setTab]   = useState<"keyword" | "issue" | "trending">("keyword");
-  const [query, setQuery] = useState("");
-  const [maxArts, setMaxArts]           = useState(200);
-  const [usePW,   setUsePW]             = useState(false);
-  const [fetchFT, setFetchFT]           = useState(false);
-  const [loading, setLoading]           = useState(false);
-  const [jobs,    setJobs]              = useState<Job[]>([]);
-  const [loadingJobs, setLoadingJobs]   = useState(true);
+const SEARCH_ENGINES = [
+  { id: "google", label: "Google Chrome", color: "border-blue-500/40 bg-blue-500/10 text-blue-300" },
+  { id: "bing", label: "Bing", color: "border-teal-500/40 bg-teal-500/10 text-teal-300" },
+  { id: "duckduckgo", label: "DuckDuckGo", color: "border-orange-500/40 bg-orange-500/10 text-orange-300" },
+] as const;
 
-  // Poll job list tiap 5 detik
+export default function NewsSearchPage() {
+  const router = useRouter();
+  const [chips, setChips] = useState<QueryChip[]>([]);
+  const [maxArts, setMaxArts] = useState(100);
+  const [fetchFT, setFetchFT] = useState(true);
+  const [includeWayback, setIncludeWayback] = useState(true);
+  const [searchEngines, setSearchEngines] = useState<string[]>(["google", "bing", "duckduckgo"]);
+  const [chromeDork, setChromeDork] = useState(true);
+  const [chromeKeyword, setChromeKeyword] = useState(true);
+  const [loading, setLoading] = useState(false);
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [loadingJobs, setLoadingJobs] = useState(true);
+  const [apiError, setApiError] = useState<string | null>(null);
+
+  const built = useMemo(() => buildQueriesFromChips(chips), [chips]);
+  const hasPlatform = (type: PlatformType) => chips.some(c => c.type === type);
+
   useEffect(() => {
     const fetchJobs = async () => {
       try {
-        const res  = await fetch(`${API_BASE}/api/news/jobs`);
+        const res = await fetch(`${API_BASE}/api/news/jobs`);
+        if (!res.ok) throw new Error("offline");
         const json = await res.json();
-        if (json.success) setJobs(json.data.jobs || []);
+        if (json.success) { setJobs(json.data.jobs || []); setApiError(null); }
       } catch {
-        // silent
+        setApiError(`Backend offline · ${API_BASE}`);
       } finally {
         setLoadingJobs(false);
       }
@@ -64,214 +81,303 @@ export default function NewsSearchPage() {
     return () => clearInterval(interval);
   }, []);
 
-  const handleSearch = async () => {
-    if (!query.trim() && tab !== "trending") return;
-    setLoading(true);
+  const addPlatform = (type: PlatformType) => {
+    if (chips.some(c => c.type === type)) return;
+    setChips(prev => [...prev, { id: newChipId(), type, value: type }]);
+  };
 
-    try {
-      let endpoint = "";
-      let body: Record<string, unknown> = {};
+  const addKeyword = () => {
+    setChips(prev => [...prev, { id: newChipId(), type: "keyword", value: "" }]);
+  };
 
-      if (tab === "keyword") {
-        endpoint = "/api/news/search/keyword";
-        body = { keyword: query, max_articles: maxArts, use_playwright: usePW, fetch_full_text: fetchFT };
-      } else if (tab === "issue") {
-        endpoint = "/api/news/search/issue";
-        body = { issue: query, max_articles: maxArts, use_playwright: usePW, fetch_full_text: fetchFT };
-      } else {
-        endpoint = "/api/news/search/trending";
-        body = { region: "ID" };
+  const updateKeyword = (id: string, value: string) => {
+    setChips(prev => prev.map(c => c.id === id ? { ...c, value } : c));
+  };
+
+  const removeChip = (id: string) => {
+    setChips(prev => prev.filter(c => c.id !== id));
+  };
+
+  const toggleEngine = (id: string) => {
+    setSearchEngines(prev => {
+      if (prev.includes(id)) {
+        if (prev.length <= 1) return prev;
+        return prev.filter(e => e !== id);
       }
+      return [...prev, id];
+    });
+  };
 
-      const res  = await fetch(`${API_BASE}${endpoint}`, {
-        method:  "POST",
+  const handleSearch = async () => {
+    if (!canSearch(chips)) return;
+    const { platforms, keywords } = buildQueriesFromChips(chips);
+    const validKeywords = keywords.filter(k => k.trim());
+    if (platforms.length === 0 && validKeywords.length === 0) return;
+
+    setLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/news/search/builder`, {
+        method: "POST",
         headers: { "Content-Type": "application/json" },
-        body:    JSON.stringify(body),
+        body: JSON.stringify({
+          platforms,
+          keywords: validKeywords,
+          max_articles: maxArts,
+          fetch_full_text: fetchFT,
+          include_wayback: includeWayback,
+          search_engines: searchEngines,
+          dork_engines: chromeDork && searchEngines.includes("google") ? ["google"] : [],
+          chrome_dork: chromeDork,
+          chrome_keyword: chromeKeyword,
+        }),
       });
       const json = await res.json();
-
-      if (json.success) {
-        const jobId = json.data.job_id;
-        router.push(`/news-results/${jobId}`);
-      } else {
-        alert("Gagal: " + json.message);
-      }
-    } catch (e) {
-      alert("Error: " + e);
+      if (json.success) router.push(`/news-results/${json.data.job_id}`);
+      else alert("Gagal: " + json.message);
+    } catch {
+      alert(`Backend offline. Jalankan backend dulu (port 8001)`);
     } finally {
       setLoading(false);
     }
   };
 
-  const handleDelete = async (jobId: string, e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (!confirm("Hapus job ini?")) return;
-    await fetch(`${API_BASE}/api/news/jobs/${jobId}`, { method: "DELETE" });
-    setJobs(prev => prev.filter(j => j.job_id !== jobId));
-  };
-
-  const handleCancel = async (jobId: string, e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    await fetch(`${API_BASE}/api/news/jobs/${jobId}/cancel`, { method: "POST" });
-    setJobs(prev => prev.map(j => j.job_id === jobId ? { ...j, status: "cancelled" } : j));
-  };
-
-  const runningJobs  = jobs.filter(j => j.status === "running" || j.status === "pending");
-  const doneJobs     = jobs.filter(j => j.status === "completed" || j.status === "cancelled" || j.status === "error");
+  const runningJobs = jobs.filter(j => j.status === "running" || j.status === "pending");
+  const doneJobs = jobs.filter(j => ["completed", "cancelled", "error"].includes(j.status));
 
   return (
-    <div className="min-h-screen bg-gray-50">
-      {/* Navbar */}
-      <nav className="bg-white border-b border-gray-200 px-6 py-4 flex items-center gap-4">
-        <span className="text-xl font-semibold text-gray-800">📰 News Scraper</span>
-        <Link href="/news-search" className="text-blue-600 text-sm hover:underline ml-4">Search</Link>
-        <Link href="/"            className="text-gray-500 text-sm hover:underline">← IG Scraper</Link>
-      </nav>
+    <DashboardLayout
+      title="Command Center"
+      subtitle="Bangun query — platform + keyword, semua di-AND"
+    >
+      <div className="space-y-6">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          {[
+            { label: "Active Jobs", value: runningJobs.length, color: "text-neon-cyan" },
+            { label: "Completed", value: doneJobs.filter(j => j.status === "completed").length, color: "text-emerald-400" },
+            { label: "Total Missions", value: jobs.length, color: "text-neon-purple" },
+            { label: "API Status", value: apiError ? "OFFLINE" : "ONLINE", color: apiError ? "text-red-400" : "text-emerald-400" },
+          ].map(s => (
+            <div key={s.label} className="glass-panel p-4 text-center">
+              <div className={`font-display text-2xl font-bold ${s.color}`}>{s.value}</div>
+              <div className="text-[10px] font-mono text-slate-500 tracking-wider mt-1 uppercase">{s.label}</div>
+            </div>
+          ))}
+        </div>
 
-      <div className="max-w-4xl mx-auto px-4 py-8 space-y-8">
+        {apiError && (
+          <div className="glass-panel border-red-500/30 p-4 flex items-start gap-3">
+            <span className="text-red-400 text-lg">⚠</span>
+            <div>
+              <p className="text-sm font-medium text-red-300">Backend Connection Failed</p>
+              <p className="text-xs text-slate-400 mt-1 font-mono">{apiError}</p>
+            </div>
+          </div>
+        )}
 
-        {/* Search Card */}
-        <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-6">
-          <h1 className="text-2xl font-bold text-gray-900 mb-1">Cari Berita</h1>
-          <p className="text-sm text-gray-500 mb-6">
-            Scraping dari Google News RSS, Bing News, NewsAPI, dan GNews secara paralel.
+        <div className="glass-panel p-6 sm:p-8">
+          <p className="text-xs text-slate-400 mb-5 pl-1 border-l-2 border-neon-cyan/30 ml-1">
+            Tambah platform media sosial atau portal berita, lalu keyword sebanyak mungkin.
+            Semua keyword di-AND. Tiap platform = pencarian dork terpisah (bukan OR).
           </p>
 
-          {/* Tab Mode */}
-          <div className="flex gap-2 mb-5">
-            {(["keyword", "issue", "trending"] as const).map(t => (
-              <button
-                key={t}
-                onClick={() => setTab(t)}
-                className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
-                  tab === t
-                    ? "bg-blue-600 text-white"
-                    : "bg-gray-100 text-gray-600 hover:bg-gray-200"
-                }`}
-              >
-                {t === "keyword"  ? "🔑 Keyword"   : ""}
-                {t === "issue"    ? "📰 Issue/Topik": ""}
-                {t === "trending" ? "🔥 Trending"   : ""}
-              </button>
+          {/* Tombol platform per kategori */}
+          <div className="space-y-4 mb-5">
+            {PLATFORM_GROUPS.map(group => (
+              <div key={group.title}>
+                <p className="text-[10px] font-mono text-slate-500 tracking-widest uppercase mb-2">{group.title}</p>
+                <div className="flex flex-wrap gap-2">
+                  {group.ids.map(id => {
+                    const p = PLATFORMS[id];
+                    const taken = hasPlatform(id);
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => addPlatform(id)}
+                        disabled={taken}
+                        className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-medium transition-all
+                          ${taken ? p.disabled : p.active}`}
+                      >
+                        <span className="text-base leading-none">+</span> {p.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             ))}
+            <div>
+              <p className="text-[10px] font-mono text-slate-500 tracking-widest uppercase mb-2">Keyword</p>
+              <button
+                type="button"
+                onClick={addKeyword}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-neon-purple/40 bg-neon-purple/10 text-purple-300 text-xs font-medium hover:bg-neon-purple/20 hover:scale-105 transition-all"
+              >
+                <span className="text-base leading-none">+</span> Keyword
+              </button>
+            </div>
           </div>
 
-          {/* Mode descriptions */}
-          {tab === "keyword" && (
-            <p className="text-xs text-gray-500 mb-4 bg-blue-50 rounded-lg p-3">
-              <strong>Keyword</strong> — search persis sesuai kata kunci. Contoh: "kenaikan harga BBM", "pilkada Pekanbaru 2024"
-            </p>
-          )}
-          {tab === "issue" && (
-            <p className="text-xs text-gray-500 mb-4 bg-amber-50 rounded-lg p-3">
-              <strong>Issue</strong> — search topik luas, otomatis expand ke sub-keyword. Contoh: "pemilu", "ekonomi Indonesia", "korupsi"
-            </p>
-          )}
-          {tab === "trending" && (
-            <p className="text-xs text-gray-500 mb-4 bg-green-50 rounded-lg p-3">
-              <strong>Trending</strong> — ambil top stories dari Google News Indonesia tanpa keyword.
-            </p>
-          )}
-
-          {/* Input */}
-          {tab !== "trending" && (
-            <div className="mb-4">
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                {tab === "keyword" ? "Keyword" : "Issue / Topik"}
-              </label>
-              <input
-                type="text"
-                value={query}
-                onChange={e => setQuery(e.target.value)}
-                onKeyDown={e => e.key === "Enter" && handleSearch()}
-                placeholder={tab === "keyword" ? "Contoh: banjir Jakarta 2025" : "Contoh: pemilu 2024"}
-                className="w-full border border-gray-300 rounded-lg px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-              />
-            </div>
-          )}
-
-          {/* Options */}
-          <div className="grid grid-cols-2 md:grid-cols-3 gap-4 mb-5">
-            {tab !== "trending" && (
-              <div>
-                <label className="block text-xs font-medium text-gray-600 mb-1">Max Artikel</label>
-                <select
-                  value={maxArts}
-                  onChange={e => setMaxArts(Number(e.target.value))}
-                  className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm"
-                >
-                  <option value={50}>50</option>
-                  <option value={100}>100</option>
-                  <option value={200}>200</option>
-                  <option value={300}>300</option>
-                  <option value={500}>500</option>
-                </select>
-              </div>
+          {/* Chips */}
+          <div className="min-h-[80px] rounded-xl border border-white/[0.06] bg-void-100/50 p-4 mb-5 space-y-2">
+            {chips.length === 0 ? (
+              <p className="text-xs font-mono text-slate-600 text-center py-4">
+                Klik + platform atau + Keyword untuk mulai
+              </p>
+            ) : (
+              chips.map(chip => {
+                if (isPlatformType(chip.type)) {
+                  const plat = chip.type;
+                  return (
+                    <div key={chip.id} className="flex items-center gap-2">
+                      <span className={`status-badge ${PLATFORMS[plat].chip} uppercase text-[10px] tracking-wider`}>
+                        ◉ {PLATFORMS[plat].label}
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-600">site:{PLATFORM_SITES[plat]}</span>
+                      <button onClick={() => removeChip(chip.id)} className="ml-auto text-slate-600 hover:text-red-400 text-xs px-2">×</button>
+                    </div>
+                  );
+                }
+                return (
+                  <div key={chip.id} className="flex items-center gap-2">
+                    <span className="text-[10px] font-mono text-neon-purple/60 w-16 flex-shrink-0">KEYWORD</span>
+                    <input
+                      type="text"
+                      value={chip.value}
+                      onChange={e => updateKeyword(chip.id, e.target.value)}
+                      onKeyDown={e => e.key === "Enter" && handleSearch()}
+                      placeholder='@username atau "kata kunci"'
+                      className="input-futuristic flex-1 py-2 text-xs"
+                    />
+                    <button onClick={() => removeChip(chip.id)} className="text-slate-600 hover:text-red-400 text-lg px-1 leading-none">×</button>
+                  </div>
+                );
+              })
             )}
+          </div>
 
-            <div className="flex items-end">
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={usePW}
-                  onChange={e => setUsePW(e.target.checked)}
-                  className="w-4 h-4 rounded"
-                />
-                <span className="text-sm text-gray-700">Playwright mode</span>
-              </label>
+          {/* Preview query */}
+          {(built.dorkQueries.length > 0 || built.regularQuery) && (
+            <div className="mb-5 p-4 rounded-xl border border-neon-cyan/10 bg-neon-cyan/5 space-y-3">
+              {built.dorkQueries.length > 0 && (
+                <div>
+                  <p className="text-[10px] font-mono text-neon-cyan/60 tracking-widest uppercase mb-2">
+                    Sistem 1 — Chrome Dork (site:platform)
+                  </p>
+                  {built.dorkQueries.map((q, i) => (
+                    <p key={i} className="text-xs font-mono text-slate-300 break-all mb-1">{q}</p>
+                  ))}
+                </div>
+              )}
+              {built.regularQuery && (
+                <div>
+                  <p className="text-[10px] font-mono text-purple-400/60 tracking-widest uppercase mb-2">
+                    Sistem 2 — Chrome Keyword (tanpa site:) + Bing/DDG
+                  </p>
+                  <p className="text-xs font-mono text-slate-300 break-all">{built.regularQuery}</p>
+                </div>
+              )}
             </div>
+          )}
 
-            <div className="flex items-end">
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={fetchFT}
-                  onChange={e => setFetchFT(e.target.checked)}
-                  className="w-4 h-4 rounded"
-                />
-                <span className="text-sm text-gray-700">Fetch full text</span>
-              </label>
+          <div className="mb-5">
+            <p className="text-[10px] font-mono text-slate-500 tracking-widest uppercase mb-2">Search Engines</p>
+            <div className="space-y-2">
+              {SEARCH_ENGINES.map(eng => {
+                const active = searchEngines.includes(eng.id);
+                return (
+                  <div
+                    key={eng.id}
+                    className={`rounded-xl border transition-all
+                      ${active ? eng.color : "border-white/10 bg-white/5 text-slate-500"}`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleEngine(eng.id)}
+                      className="w-full flex items-center gap-3 px-3 py-2 text-xs font-medium text-left"
+                    >
+                      {active ? "✓ " : ""}{eng.label}
+                    </button>
+                    {active && eng.id === "google" && (
+                      <div className="px-3 pb-3 pt-0 space-y-1.5 border-t border-white/[0.06] mt-0">
+                        <p className="text-[10px] font-mono text-slate-500 pt-2">Dua sistem Chrome (paralel):</p>
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={chromeDork}
+                            onChange={e => setChromeDork(e.target.checked)}
+                            className="accent-neon-cyan w-3.5 h-3.5 rounded"
+                          />
+                          <span className="text-[10px] font-mono text-slate-400">
+                            Sistem 1 — Dork Playwright (site:platform)
+                          </span>
+                        </label>
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={chromeKeyword}
+                            onChange={e => setChromeKeyword(e.target.checked)}
+                            className="accent-neon-purple w-3.5 h-3.5 rounded"
+                          />
+                          <span className="text-[10px] font-mono text-slate-400">
+                            Sistem 2 — Keyword saja (tanpa site:)
+                          </span>
+                        </label>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
+            <p className="text-[10px] font-mono text-slate-600 mt-2">
+              Chrome buka 2 tab terpisah: dork (site:) dan keyword biasa. Bing/DDG hanya keyword.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 mb-6">
+            <div>
+              <label className="block text-[10px] font-mono text-slate-500 tracking-widest uppercase mb-2">Max Results</label>
+              <select value={maxArts} onChange={e => setMaxArts(Number(e.target.value))} className="select-futuristic">
+                {[20, 50, 100, 200, 300, 500].map(n => <option key={n} value={n}>{n}</option>)}
+              </select>
+              <p className="text-[9px] font-mono text-slate-600 mt-1">Pagination otomatis per engine</p>
+            </div>
+            <label className="flex items-end gap-2 cursor-pointer pb-1">
+              <input type="checkbox" checked={fetchFT} onChange={e => setFetchFT(e.target.checked)} className="accent-neon-cyan w-4 h-4 rounded" />
+              <span className="text-xs text-slate-400">Full text</span>
+            </label>
+            <label className="flex items-end gap-2 cursor-pointer pb-1">
+              <input type="checkbox" checked={includeWayback} onChange={e => setIncludeWayback(e.target.checked)} className="accent-neon-cyan w-4 h-4 rounded" />
+              <span className="text-xs text-slate-400">Wayback</span>
+            </label>
           </div>
 
           <button
             onClick={handleSearch}
-            disabled={loading || (tab !== "trending" && !query.trim())}
-            className="w-full bg-blue-600 text-white py-3 rounded-lg font-medium hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+            disabled={loading || !canSearch(chips)}
+            className="btn-neon w-full font-display tracking-wider text-sm uppercase"
           >
-            {loading ? "Memulai job..." : tab === "trending" ? "🔥 Ambil Trending" : "🔍 Cari Berita"}
+            {loading ? "◌ Initializing..." : "◎ Launch Mission"}
           </button>
         </div>
 
-        {/* Running Jobs */}
         {runningJobs.length > 0 && (
-          <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-6">
-            <h2 className="text-lg font-semibold text-gray-800 mb-4 flex items-center gap-2">
-              <span className="relative flex h-3 w-3">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-3 w-3 bg-blue-500"></span>
+          <div className="glass-panel p-6">
+            <h2 className="font-display text-sm font-semibold tracking-widest text-neon-cyan uppercase mb-4 flex items-center gap-2">
+              <span className="relative flex h-2 w-2">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-neon-cyan opacity-75" />
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-neon-cyan" />
               </span>
-              Job Berjalan ({runningJobs.length})
+              Active Missions ({runningJobs.length})
             </h2>
-            <div className="space-y-3">
+            <div className="space-y-2">
               {runningJobs.map(job => (
                 <Link key={job.job_id} href={`/news-results/${job.job_id}`}>
-                  <div className="flex items-center justify-between p-3 rounded-lg border border-blue-100 bg-blue-50 hover:bg-blue-100 transition-colors cursor-pointer">
-                    <div>
-                      <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${STATUS_COLORS[job.status]}`}>
-                        {STATUS_LABELS[job.status]}
-                      </span>
-                      <span className="ml-2 text-sm font-medium text-gray-800">{job.query}</span>
-                      <span className="ml-2 text-xs text-gray-500">({job.mode})</span>
+                  <div className="flex items-center justify-between p-3 rounded-xl border border-neon-cyan/10 bg-neon-cyan/5 hover:bg-neon-cyan/10 transition-colors cursor-pointer group">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className={`status-badge flex-shrink-0 ${STATUS_STYLE[job.status]}`}>{STATUS_LABELS[job.status]}</span>
+                      <span className="text-sm text-slate-200 truncate font-mono">{job.query}</span>
                     </div>
-                    <button
-                      onClick={e => handleCancel(job.job_id, e)}
-                      className="text-xs text-red-500 hover:text-red-700 px-2 py-1 rounded hover:bg-red-50"
-                    >
-                      Batal
-                    </button>
+                    <span className="text-neon-cyan opacity-0 group-hover:opacity-100 transition-opacity text-xs">→</span>
                   </div>
                 </Link>
               ))}
@@ -279,29 +385,29 @@ export default function NewsSearchPage() {
           </div>
         )}
 
-        {/* History */}
         {doneJobs.length > 0 && (
-          <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-6">
-            <h2 className="text-lg font-semibold text-gray-800 mb-4">Riwayat Job</h2>
-            <div className="space-y-2">
-              {doneJobs.slice(0, 20).map(job => (
-                <div key={job.job_id} className="flex items-center justify-between">
+          <div className="glass-panel p-6">
+            <h2 className="font-display text-sm font-semibold tracking-widest text-slate-400 uppercase mb-4">Mission Log</h2>
+            <div className="space-y-1">
+              {doneJobs.slice(0, 15).map(job => (
+                <div key={job.job_id} className="flex items-center gap-2 group">
                   <Link href={`/news-results/${job.job_id}`} className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2 p-2 rounded-lg hover:bg-gray-50 transition-colors">
-                      <span className={`text-xs px-2 py-0.5 rounded-full font-medium flex-shrink-0 ${STATUS_COLORS[job.status]}`}>
-                        {STATUS_LABELS[job.status]}
-                      </span>
-                      <span className="text-sm font-medium text-gray-800 truncate">{job.query}</span>
-                      <span className="text-xs text-gray-400 flex-shrink-0">
-                        {job.total_fetched} artikel · {job.mode}
-                      </span>
+                    <div className="flex items-center gap-2 p-2.5 rounded-xl hover:bg-white/[0.03] transition-colors">
+                      <span className={`status-badge flex-shrink-0 ${STATUS_STYLE[job.status]}`}>{STATUS_LABELS[job.status]}</span>
+                      <span className="text-sm text-slate-300 truncate font-mono">{job.query}</span>
+                      <span className="text-[10px] text-slate-600 flex-shrink-0 ml-auto font-mono">{job.total_fetched} hits</span>
                     </div>
                   </Link>
                   <button
-                    onClick={e => handleDelete(job.job_id, e)}
-                    className="ml-2 text-xs text-gray-400 hover:text-red-500 px-2 py-1 rounded hover:bg-red-50 flex-shrink-0"
+                    onClick={async e => {
+                      e.preventDefault();
+                      if (!confirm("Hapus?")) return;
+                      await fetch(`${API_BASE}/api/news/jobs/${job.job_id}`, { method: "DELETE" });
+                      setJobs(prev => prev.filter(j => j.job_id !== job.job_id));
+                    }}
+                    className="text-[10px] text-slate-600 hover:text-red-400 px-2 py-1 opacity-0 group-hover:opacity-100 transition-all font-mono"
                   >
-                    Hapus
+                    DEL
                   </button>
                 </div>
               ))}
@@ -309,10 +415,10 @@ export default function NewsSearchPage() {
           </div>
         )}
 
-        {loadingJobs && (
-          <p className="text-center text-sm text-gray-400">Memuat riwayat job...</p>
+        {loadingJobs && jobs.length === 0 && (
+          <p className="text-center text-xs font-mono text-slate-600 animate-pulse">LOADING MISSION DATA...</p>
         )}
       </div>
-    </div>
+    </DashboardLayout>
   );
 }

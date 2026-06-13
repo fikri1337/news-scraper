@@ -1,0 +1,27 @@
+# Python
+backend/venv/
+backend/__pycache__/
+backend/engine/__pycache__/
+*.pyc
+
+# Secrets & cookies
+backend/.env
+frontend/.env.local
+backend/cookies/
+*.json.bak
+
+# Browser profiles
+chrome_profile_news/
+backend/chrome_profile_social/
+
+# Output & jobs
+backend/output/
+backend/engine/news_jobs/
+
+# Node
+frontend/node_modules/
+frontend/.next/
+
+# OS
+.DS_Store
+Thumbs.db

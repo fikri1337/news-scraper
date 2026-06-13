@@ -103,7 +103,7 @@ def _update_state(job_id: str, **kwargs):
 # ── Public API ───────────────────────────────────────────────────────────────
 
 def create_job(
-    mode: str,        # "keyword" | "issue" | "trending"
+    mode: str,        # "keyword" | "issue" | "dork" | "trending"
     query: str,
     config: dict,
 ) -> str:
@@ -218,26 +218,55 @@ def _run_worker(job_id: str, mode: str, query: str, config: dict):
     _log(job_id, f"Worker started — mode={mode} query='{query}'")
 
     try:
-        # Lazy import agar tidak blokir startup FastAPI
-        from news_scraper import NewsScraperV1
+        import sys
+        _engine = os.path.dirname(os.path.abspath(__file__))
+        if _engine not in sys.path:
+            sys.path.insert(0, _engine)
+
+        from news_scraper import NewsScraperV2
 
         use_playwright  = config.get("use_playwright", False)
         fetch_full_text = config.get("fetch_full_text", False)
         max_articles    = config.get("max_articles", 200)
+        include_wayback = config.get("include_wayback", True)
 
-        scraper = NewsScraperV1(
+        scraper = NewsScraperV2(
             use_playwright=use_playwright,
             fetch_full_text=fetch_full_text,
         )
 
         if mode == "keyword":
-            result = scraper.search_keyword(query, max_articles)
+            result = scraper.search_keyword(query, max_articles, fetch_full_text=fetch_full_text)
         elif mode == "issue":
-            result = scraper.search_issue(query, max_articles)
+            result = scraper.search_issue(query, max_articles, fetch_full_text=fetch_full_text)
+        elif mode == "dork":
+            result = scraper.search_dork(
+                query,
+                max_articles,
+                fetch_full_text=fetch_full_text,
+                include_wayback=include_wayback,
+                search_engines=config.get("search_engines"),
+                dork_engines=config.get("dork_engines"),
+            )
+        elif mode == "builder":
+            result = scraper.search_builder(
+                platforms=config.get("platforms", []),
+                keywords=config.get("keywords", []),
+                max_articles=max_articles,
+                fetch_full_text=fetch_full_text,
+                include_wayback=include_wayback,
+                use_playwright=use_playwright,
+                search_engines=config.get("search_engines"),
+                dork_engines=config.get("dork_engines"),
+                chrome_dork=config.get("chrome_dork"),
+                chrome_keyword=config.get("chrome_keyword"),
+            )
         elif mode == "trending":
             result = scraper.get_trending(config.get("region", "ID"))
         else:
             raise ValueError(f"Mode tidak dikenal: {mode}")
+
+        scraper.close()
 
         if _is_cancelled(job_id):
             _update_state(job_id, status=JobStatus.CANCELLED)
