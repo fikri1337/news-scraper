@@ -88,10 +88,16 @@ class BuilderSearchRequest(BaseModel):
     dork_engines: list[str] = Field(default_factory=lambda: ["google"])
     chrome_dork: bool = True
     chrome_keyword: bool = True
+    direct_scrape: bool = False
+    direct_sites: list[str] = Field(default_factory=list)
 
 
 class TrendingSearchRequest(BaseModel):
     region: str = "ID"
+    topics: list[str] = Field(default_factory=lambda: ["top", "indonesia"])
+    include_perspectives: bool = True
+    max_articles: int = 300
+    fetch_full_text: bool = False
 
 
 @app.get("/")

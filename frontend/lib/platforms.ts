@@ -138,3 +138,10 @@ export const PLATFORM_GROUPS: { title: string; ids: PlatformType[] }[] = [
     ids: ["jakartapost"],
   },
 ];
+
+/** Platform IDs yang mendukung direct scraping (langsung ke search endpoint situs) */
+export const DIRECT_SCRAPE_SITES: PlatformType[] = [
+  "kompas", "tempo", "mediaindonesia",
+  "bisnis", "kontan", "katadata",
+  "antaranews", "jakartapost",
+];

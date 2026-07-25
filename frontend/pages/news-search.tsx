@@ -11,7 +11,8 @@ import {
   newChipId,
   isPlatformType,
 } from "../lib/queryBuilder";
-import { PLATFORMS, PLATFORM_GROUPS } from "../lib/platforms";
+import { PLATFORMS, PLATFORM_GROUPS, DIRECT_SCRAPE_SITES } from "../lib/platforms";
+import { confirmAction } from "../lib/confirmToast";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8001";
 
@@ -59,9 +60,20 @@ export default function NewsSearchPage() {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [loadingJobs, setLoadingJobs] = useState(true);
   const [apiError, setApiError] = useState<string | null>(null);
+  const [trendingTopics, setTrendingTopics] = useState<string[]>(["top", "indonesia"]);
+  const [trendingPerspectives, setTrendingPerspectives] = useState(true);
+  const [showTrending, setShowTrending] = useState(false);
 
   const built = useMemo(() => buildQueriesFromChips(chips), [chips]);
   const hasPlatform = (type: PlatformType) => chips.some(c => c.type === type);
+  const [directScrape, setDirectScrape] = useState(true);
+  const directSites = useMemo(
+    () => chips
+      .filter(c => isPlatformType(c.type) && DIRECT_SCRAPE_SITES.includes(c.type as PlatformType))
+      .map(c => c.type as string),
+    [chips]
+  );
+  const hasDirectSites = directSites.length > 0;
 
   useEffect(() => {
     const fetchJobs = async () => {
@@ -129,6 +141,32 @@ export default function NewsSearchPage() {
           dork_engines: chromeDork && searchEngines.includes("google") ? ["google"] : [],
           chrome_dork: chromeDork,
           chrome_keyword: chromeKeyword,
+          direct_scrape: directScrape && hasDirectSites,
+          direct_sites: directSites,
+        }),
+      });
+      const json = await res.json();
+      if (json.success) router.push(`/news-results/${json.data.job_id}`);
+      else alert("Gagal: " + json.message);
+    } catch {
+      alert(`Backend offline. Jalankan backend dulu (port 8001)`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleTrending = async () => {
+    setLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/news/search/trending`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          region: "ID",
+          topics: trendingTopics,
+          include_perspectives: trendingPerspectives,
+          max_articles: 300,
+          fetch_full_text: fetchFT,
         }),
       });
       const json = await res.json();
@@ -333,7 +371,7 @@ export default function NewsSearchPage() {
             </p>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 mb-6">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-6">
             <div>
               <label className="block text-[10px] font-mono text-slate-500 tracking-widest uppercase mb-2">Max Results</label>
               <select value={maxArts} onChange={e => setMaxArts(Number(e.target.value))} className="select-futuristic">
@@ -349,15 +387,103 @@ export default function NewsSearchPage() {
               <input type="checkbox" checked={includeWayback} onChange={e => setIncludeWayback(e.target.checked)} className="accent-neon-cyan w-4 h-4 rounded" />
               <span className="text-xs text-slate-400">Wayback</span>
             </label>
+            <label className={`flex items-end gap-2 cursor-pointer pb-1 ${!hasDirectSites ? 'opacity-40' : ''}`}>
+              <input
+                type="checkbox"
+                checked={directScrape && hasDirectSites}
+                onChange={e => setDirectScrape(e.target.checked)}
+                disabled={!hasDirectSites}
+                className="accent-emerald-400 w-4 h-4 rounded"
+              />
+              <div>
+                <span className="text-xs text-slate-400">Direct Scrape</span>
+                {hasDirectSites && directScrape && (
+                  <p className="text-[9px] font-mono text-emerald-400/60 mt-0.5">
+                    {directSites.length} situs
+                  </p>
+                )}
+                {!hasDirectSites && (
+                  <p className="text-[9px] font-mono text-slate-600 mt-0.5">
+                    Pilih platform berita
+                  </p>
+                )}
+              </div>
+            </label>
           </div>
 
-          <button
-            onClick={handleSearch}
-            disabled={loading || !canSearch(chips)}
-            className="btn-neon w-full font-display tracking-wider text-sm uppercase"
-          >
-            {loading ? "◌ Initializing..." : "◎ Launch Mission"}
-          </button>
+          <div className="flex flex-col sm:flex-row gap-4">
+            <button
+              onClick={() => confirmAction("Apakah Anda yakin ingin memulai misi?", handleSearch)}
+              disabled={loading || !canSearch(chips)}
+              className="btn-neon flex-1 font-display tracking-wider text-sm uppercase"
+            >
+              {loading ? "◌ Initializing..." : "◎ Launch Mission"}
+            </button>
+            <button
+              onClick={() => setShowTrending(!showTrending)}
+              disabled={loading}
+              className={`px-6 py-3 rounded-xl border font-display tracking-wider text-sm uppercase transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
+                showTrending
+                  ? "border-orange-500/60 bg-orange-500/20 text-orange-300 shadow-lg shadow-orange-500/10"
+                  : "border-orange-500/40 bg-orange-500/10 text-orange-400 hover:bg-orange-500/20 hover:scale-[1.02]"
+              }`}
+            >
+              🔥 Trending
+            </button>
+          </div>
+
+          {/* Trending Panel */}
+          {showTrending && (
+            <div className="mt-4 p-5 rounded-xl border border-orange-500/20 bg-orange-500/[0.03] space-y-4">
+              <p className="text-[10px] font-mono text-orange-400/70 tracking-widest uppercase">Trending Scan — Google News Topics</p>
+              <div className="flex flex-wrap gap-2">
+                {[
+                  { id: "top", label: "Top Stories" },
+                  { id: "indonesia", label: "Indonesia" },
+                  { id: "world", label: "World" },
+                ].map(t => {
+                  const active = trendingTopics.includes(t.id);
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setTrendingTopics(prev =>
+                        active ? prev.filter(x => x !== t.id) : [...prev, t.id]
+                      )}
+                      className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-all ${
+                        active
+                          ? "border-orange-500/50 bg-orange-500/20 text-orange-300"
+                          : "border-white/10 bg-white/[0.03] text-slate-500 hover:text-slate-300 hover:border-white/20"
+                      }`}
+                    >
+                      {active ? "◉" : "○"} {t.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex items-center gap-6">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={trendingPerspectives}
+                    onChange={e => setTrendingPerspectives(e.target.checked)}
+                    className="accent-orange-400 w-4 h-4 rounded"
+                  />
+                  <div>
+                    <span className="text-xs text-slate-400">More Headlines & Perspectives</span>
+                    <p className="text-[9px] font-mono text-slate-600">Klik setiap cluster untuk artikel tambahan</p>
+                  </div>
+                </label>
+              </div>
+              <button
+                onClick={() => confirmAction(`Mulai Trending Scan (${trendingTopics.length} topik)?`, handleTrending)}
+                disabled={loading || trendingTopics.length === 0}
+                className="w-full px-6 py-3 rounded-xl border border-orange-500/40 bg-gradient-to-r from-orange-500/20 to-red-500/20 text-orange-300 font-display tracking-wider text-sm uppercase hover:from-orange-500/30 hover:to-red-500/30 hover:scale-[1.01] transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {loading ? "◌ Scanning..." : `🔥 Launch Trending Scan (${trendingTopics.length} topik)`}
+              </button>
+            </div>
+          )}
         </div>
 
         {runningJobs.length > 0 && (
@@ -399,11 +525,12 @@ export default function NewsSearchPage() {
                     </div>
                   </Link>
                   <button
-                    onClick={async e => {
+                    onClick={(e) => {
                       e.preventDefault();
-                      if (!confirm("Hapus?")) return;
-                      await fetch(`${API_BASE}/api/news/jobs/${job.job_id}`, { method: "DELETE" });
-                      setJobs(prev => prev.filter(j => j.job_id !== job.job_id));
+                      confirmAction("Hapus misi ini?", async () => {
+                        await fetch(`${API_BASE}/api/news/jobs/${job.job_id}`, { method: "DELETE" });
+                        setJobs(prev => prev.filter(j => j.job_id !== job.job_id));
+                      });
                     }}
                     className="text-[10px] text-slate-600 hover:text-red-400 px-2 py-1 opacity-0 group-hover:opacity-100 transition-all font-mono"
                   >

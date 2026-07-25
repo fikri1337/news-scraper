@@ -10,7 +10,20 @@ const SOURCE_LABELS: Record<string, string> = {
   serpapi_dork: "SerpAPI",
   dork: "Dork",
   wayback: "Archive",
-  google_rss_trending: "Trending",
+  google_rss_trending: "Trending (RSS)",
+  google_news_trending: "Trending",
+  dork_google: "Google Dork",
+  web_google: "Google",
+  web_bing: "Bing",
+  web_duckduckgo: "DuckDuckGo",
+  direct_kompas: "Kompas",
+  direct_tempo: "Tempo",
+  direct_mediaindonesia: "Media Indonesia",
+  direct_bisnis: "Bisnis",
+  direct_kontan: "Kontan",
+  direct_katadata: "Katadata",
+  direct_antaranews: "Antara",
+  direct_jakartapost: "Jakarta Post",
 };
 
 interface Article {

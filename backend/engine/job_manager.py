@@ -260,9 +260,16 @@ def _run_worker(job_id: str, mode: str, query: str, config: dict):
                 dork_engines=config.get("dork_engines"),
                 chrome_dork=config.get("chrome_dork"),
                 chrome_keyword=config.get("chrome_keyword"),
+                direct_scrape=config.get("direct_scrape", False),
+                direct_sites=config.get("direct_sites", []),
             )
         elif mode == "trending":
-            result = scraper.get_trending(config.get("region", "ID"))
+            result = scraper.get_trending(
+                region=config.get("region", "ID"),
+                topics=config.get("topics", ["top", "indonesia"]),
+                include_perspectives=config.get("include_perspectives", True),
+                max_articles=config.get("max_articles", 300),
+            )
         else:
             raise ValueError(f"Mode tidak dikenal: {mode}")
 
@@ -282,6 +289,7 @@ def _run_worker(job_id: str, mode: str, query: str, config: dict):
             sources_used=result.get("sources_used", []),
             sub_queries=result.get("sub_queries", []),
             success=result.get("success", False),
+            ai_summary=result.get("ai_summary"),
         )
         _log(job_id, f"Selesai: {len(articles)} artikel")
 

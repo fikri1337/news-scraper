@@ -5,7 +5,7 @@ import {
 } from "./platforms";
 
 export type { PlatformType } from "./platforms";
-export { PLATFORM_SITES, PLATFORM_GROUPS, PLATFORMS } from "./platforms";
+export { PLATFORM_SITES, PLATFORM_GROUPS, PLATFORMS, DIRECT_SCRAPE_SITES } from "./platforms";
 
 export type ChipType = PlatformType | "keyword";
 

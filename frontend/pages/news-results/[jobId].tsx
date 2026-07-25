@@ -3,6 +3,7 @@ import { useRouter } from "next/router";
 import Link from "next/link";
 import NewsCard from "../../components/NewsCard";
 import DashboardLayout from "../../components/DashboardLayout";
+import { confirmAction } from "../../lib/confirmToast";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8001";
 
@@ -37,6 +38,13 @@ interface JobState {
   updated_at: string;
   progress_log: string[];
   error: string | null;
+  ai_summary?: {
+    summary_html: string;
+    summary_text: string;
+    generated_at: string;
+    model_used: string;
+    articles_analyzed: number;
+  } | null;
 }
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -50,7 +58,21 @@ const SOURCE_LABELS: Record<string, string> = {
   dork: "Google Dork",
   builder: "Query Builder",
   wayback: "Wayback",
-  google_rss_trending: "Trending",
+  google_rss_trending: "Trending (RSS)",
+  google_news_trending: "Trending (GNews)",
+  // Direct scraper sources
+  direct_kompas: "Kompas (Direct)",
+  direct_tempo: "Tempo (Direct)",
+  direct_mediaindonesia: "Media Indonesia (Direct)",
+  direct_bisnis: "Bisnis (Direct)",
+  direct_kontan: "Kontan (Direct)",
+  direct_katadata: "Katadata (Direct)",
+  direct_antaranews: "Antara News (Direct)",
+  direct_jakartapost: "Jakarta Post (Direct)",
+  direct_antara_news: "Antara News (Direct)",
+  direct_bisnis_indonesia: "Bisnis (Direct)",
+  direct_media_indonesia: "Media Indonesia (Direct)",
+  direct_jakarta_post: "Jakarta Post (Direct)",
 };
 
 const STATUS_STYLE: Record<string, string> = {
@@ -82,6 +104,7 @@ export default function NewsResultsPage() {
   const [filterSrc, setFilterSrc] = useState("");
   const [viewMode, setViewMode] = useState<"cards" | "table">("cards");
   const [showLog, setShowLog] = useState(false);
+  const [showSummary, setShowSummary] = useState(true);
 
   const isDone = (status: string) => ["completed", "cancelled", "error"].includes(status);
 
@@ -184,7 +207,7 @@ export default function NewsResultsPage() {
             </div>
             {isDone(job.status) && (
               <button
-                onClick={() => window.open(`${API_BASE}/api/news/jobs/${jobId}/export/csv`, "_blank")}
+                onClick={() => confirmAction("Export data ini ke CSV?", () => window.open(`${API_BASE}/api/news/jobs/${jobId}/export/csv`, "_blank"))}
                 className="px-4 py-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-400 text-xs font-mono hover:bg-emerald-500/20 transition-colors"
               >
                 ↓ EXPORT CSV
@@ -233,6 +256,35 @@ export default function NewsResultsPage() {
                   {SOURCE_LABELS[s] || s}
                 </span>
               ))}
+            </div>
+          )}
+
+          {/* AI Summary Panel */}
+          {job.ai_summary?.summary_html && (
+            <div className="mt-5">
+              <button
+                onClick={() => setShowSummary(v => !v)}
+                className="flex items-center gap-2 text-xs font-mono text-orange-400 hover:text-orange-300 transition-colors mb-3"
+              >
+                <span className="text-base">🤖</span>
+                {showSummary ? "▲ HIDE AI ANALYSIS" : "▼ SHOW AI ANALYSIS"}
+                <span className="text-[9px] text-slate-600">
+                  ({job.ai_summary.articles_analyzed} articles · {job.ai_summary.model_used})
+                </span>
+              </button>
+              {showSummary && (
+                <div className="rounded-xl border border-orange-500/20 bg-gradient-to-br from-orange-500/[0.03] to-red-500/[0.03] p-6 overflow-auto max-h-[600px]">
+                  <div
+                    className="prose prose-invert prose-sm max-w-none"
+                    dangerouslySetInnerHTML={{ __html: job.ai_summary.summary_html }}
+                  />
+                  <div className="mt-4 pt-3 border-t border-white/[0.06] flex items-center gap-2">
+                    <span className="text-[9px] font-mono text-slate-600">
+                      Generated {new Date(job.ai_summary.generated_at).toLocaleString("id-ID")}
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

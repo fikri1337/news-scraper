@@ -42,6 +42,7 @@ load_dotenv(os.path.join(_BACKEND_ROOT, ".env"))
 init(autoreset=True)
 
 from platforms import SITE_PLATFORMS
+from direct_scraper import scrape_sites as direct_scrape_sites, SUPPORTED_SITES as DIRECT_SUPPORTED_SITES
 
 # ── CONFIG ─────────────────────────────────────────────────────────────────
 HEADLESS        = os.getenv("HEADLESS", "true").lower() == "true"
@@ -244,6 +245,256 @@ def fetch_google_news_rss_trending(region: str = DEFAULT_REGION) -> List[Dict]:
     except Exception as e:
         print(Fore.RED + f"   ❌ Google Trending error: {e}")
         return []
+
+
+# ── Google News Topic URLs ────────────────────────────────────────────────
+GNEWS_TOPICS: Dict[str, str] = {
+    "top":          "CAAqJggKIiBDQkFTRWdvSUwyMHZNRFZxYUdjU0JtVnVMVWRDR1FBUAE",
+    "indonesia":    "CAAqJQgKIh9DQkFTRVFvSUwyMHZNRE55ZVc0U0JXVnVMVWRDS0FBUAE",
+    "world":        "CAAqJggKIiBDQkFTRWdvSUwyMHZNRGx1YlY4U0JtVnVMVWRDS0FBUAE",
+    "business":     "CAAqJggKIiBDQkFTRWdvSUwyMHZNRGx6TVdZU0JtVnVMVWRDR1FBUAE",
+    "technology":   "CAAqJggKIiBDQkFTRWdvSUwyMHZNRGRqTVhZU0JtVnVMVWRDS0FBUAE",
+    "entertainment":"CAAqJggKIiBDQkFTRWdvSUwyMHZNREpxYW5RU0JtVnVMVWRDS0FBUAE",
+    "sports":       "CAAqJggKIiBDQkFTRWdvSUwyMHZNRFp1ZEdvU0JtVnVMVWRDS0FBUAE",
+    "science":      "CAAqJggKIiBDQkFTRWdvSUwyMHZNRFp0Y1RjU0JtVnVMVWRDS0FBUAE",
+    "health":       "CAAqJQgKIh9DQkFTRVFvSUwyMHZNR3QwTlRFU0JXVnVMVWRDS0FBUAE",
+}
+
+_GNEWS_EXTRACT_JS = """() => {
+    const articles = [];
+    const seen = new Set();
+
+    // Ambil semua link artikel (class WwrzSb di topics page, VDXfz di stories page)
+    const links = document.querySelectorAll('a.WwrzSb, a.VDXfz, a.JtKRv');
+    for (const a of links) {
+        const href = a.getAttribute('href') || '';
+        if (!href.includes('/read/') && !href.includes('/articles/')) continue;
+
+        const fullUrl = href.startsWith('http') ? href
+            : href.startsWith('./') ? 'https://news.google.com' + href.slice(1)
+            : 'https://news.google.com' + href;
+
+        if (seen.has(fullUrl)) continue;
+        seen.add(fullUrl);
+
+        // Cari judul — bisa di dalam elemen itu sendiri atau parent
+        let title = a.textContent.trim();
+        const parentCard = a.closest('article, [class*="card"], div[class]');
+        if (parentCard) {
+            const h = parentCard.querySelector('h3, h4, [class*="title"]');
+            if (h && h.textContent.trim().length > title.length) {
+                title = h.textContent.trim();
+            }
+        }
+
+        // Cari source/publisher
+        let source = '';
+        if (parentCard) {
+            const srcEl = parentCard.querySelector('[data-n-tid], .vr1PYe, time + span, [class*="source"]');
+            if (srcEl) source = srcEl.textContent.trim();
+        }
+
+        // Cari waktu
+        let timeStr = '';
+        if (parentCard) {
+            const timeEl = parentCard.querySelector('time, [datetime]');
+            if (timeEl) {
+                timeStr = timeEl.getAttribute('datetime') || timeEl.textContent.trim();
+            }
+        }
+
+        if (title.length > 10) {
+            articles.push({ title, url: fullUrl, source, time: timeStr });
+        }
+    }
+    return articles;
+}"""
+
+_GNEWS_STORIES_LINKS_JS = """() => {
+    const links = [];
+    const seen = new Set();
+    const els = document.querySelectorAll('a.jKHa4e, a[href*="/stories/"]');
+    for (const a of els) {
+        const href = a.getAttribute('href') || '';
+        if (!href.includes('/stories/')) continue;
+        const fullUrl = href.startsWith('http') ? href
+            : href.startsWith('./') ? 'https://news.google.com' + href.slice(1)
+            : 'https://news.google.com' + href;
+        if (!seen.has(fullUrl)) {
+            seen.add(fullUrl);
+            links.push(fullUrl);
+        }
+    }
+    return links;
+}"""
+
+
+def fetch_google_news_trending_playwright(
+    topics: Optional[List[str]] = None,
+    include_perspectives: bool = True,
+    max_articles: int = 300,
+    region: str = DEFAULT_REGION,
+) -> List[Dict]:
+    """
+    Scrape Google News Topics page via Playwright.
+    Scroll infinite + klik semua "More headlines and perspectives".
+    Return ratusan artikel trending.
+    """
+    topics = topics or ["top", "indonesia"]
+    lang = "id" if region == "ID" else "en"
+    all_articles: List[Dict] = []
+    seen_urls: set = set()
+
+    print(Fore.CYAN + f"\n🔥 [Google News Playwright] topics={topics} perspectives={include_perspectives}")
+
+    pw = None
+    ctx = None
+    try:
+        pw = sync_playwright().start()
+        stealth = """
+            Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+            window.chrome = { runtime: {} };
+            delete navigator.__proto__.webdriver;
+            Object.defineProperty(navigator, 'languages', {get: () => ['id-ID','id','en-US','en']});
+        """
+        args = [
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox", "--disable-notifications",
+            "--window-size=1366,768",
+        ]
+        if PROXY:
+            args.append(f"--proxy-server={PROXY}")
+
+        ctx = pw.chromium.launch_persistent_context(
+            os.path.join(CHROME_PROFILE, "chrome_trending"),
+            headless=HEADLESS,
+            args=args,
+            user_agent=UA,
+            locale="id-ID",
+            timezone_id="Asia/Jakarta",
+            viewport={"width": 1366, "height": 768},
+        )
+        ctx.on("page", lambda p: p.add_init_script(stealth))
+
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+
+        def smart_block(route):
+            rt = route.request.resource_type
+            url = route.request.url
+            if rt in ("image", "media", "font") and "google" not in url:
+                route.abort()
+            else:
+                route.continue_()
+        page.route("**/*", smart_block)
+
+        for topic_key in topics:
+            topic_id = GNEWS_TOPICS.get(topic_key, topic_key)
+            topic_url = (
+                f"https://news.google.com/topics/{topic_id}"
+                f"?hl={lang}-{region}&gl={region}&ceid={region}%3A{lang}"
+            )
+            print(Fore.YELLOW + f"\n   📰 Topic '{topic_key}': {topic_url[:80]}...")
+
+            try:
+                page.goto(topic_url, wait_until="domcontentloaded", timeout=30000)
+                time.sleep(random.uniform(3.0, 5.0))
+
+                # ── Infinite scroll untuk load semua cluster ──
+                MAX_SCROLLS = 12
+                for scroll_i in range(MAX_SCROLLS):
+                    page.keyboard.press("End")
+                    time.sleep(random.uniform(1.5, 2.5))
+                    page.keyboard.press("End")
+                    time.sleep(random.uniform(1.0, 2.0))
+
+                    # Cek apakah konten baru muncul
+                    current_height = page.evaluate("document.body.scrollHeight")
+                    if scroll_i > 0:
+                        if current_height == prev_height:
+                            print(Fore.YELLOW + f"      Scroll {scroll_i+1}: no new content - stop")
+                            break
+                    prev_height = current_height
+                    print(Fore.CYAN + f"      Scroll {scroll_i+1}: height={current_height}")
+
+                # ── Extract artikel dari halaman utama topic ──
+                main_results = page.evaluate(_GNEWS_EXTRACT_JS) or []
+                added_main = 0
+                for art in main_results:
+                    url = art.get("url", "")
+                    if url and url not in seen_urls:
+                        seen_urls.add(url)
+                        all_articles.append({
+                            "title": art.get("title", ""),
+                            "url": url,
+                            "description": "",
+                            "source": art.get("source", ""),
+                            "publishedAt": art.get("time", ""),
+                            "topic": topic_key,
+                            "source_type": "google_news_trending",
+                        })
+                        added_main += 1
+                print(Fore.GREEN + f"   +{added_main} artikel dari topic '{topic_key}' (main page)")
+
+                # ── Klik semua "More headlines and perspectives" ──
+                if include_perspectives:
+                    story_links = page.evaluate(_GNEWS_STORIES_LINKS_JS) or []
+                    print(Fore.CYAN + f"   Found {len(story_links)} 'More headlines' links")
+
+                    for si, story_url in enumerate(story_links):
+                        if len(all_articles) >= max_articles:
+                            break
+                        try:
+                            page.goto(story_url, wait_until="domcontentloaded", timeout=25000)
+                            time.sleep(random.uniform(2.5, 4.0))
+
+                            # Scroll halaman stories
+                            for _ in range(3):
+                                page.keyboard.press("End")
+                                time.sleep(random.uniform(0.8, 1.5))
+
+                            story_results = page.evaluate(_GNEWS_EXTRACT_JS) or []
+                            added_story = 0
+                            for art in story_results:
+                                url = art.get("url", "")
+                                if url and url not in seen_urls:
+                                    seen_urls.add(url)
+                                    all_articles.append({
+                                        "title": art.get("title", ""),
+                                        "url": url,
+                                        "description": "",
+                                        "source": art.get("source", ""),
+                                        "publishedAt": art.get("time", ""),
+                                        "topic": topic_key,
+                                        "source_type": "google_news_trending",
+                                    })
+                                    added_story += 1
+                            if added_story > 0:
+                                print(Fore.CYAN + f"      Story {si+1}/{len(story_links)}: +{added_story} artikel")
+                        except Exception as e:
+                            print(Fore.YELLOW + f"      Story {si+1} skip: {e}")
+                            continue
+
+                    # Kembali ke topic page untuk topic berikutnya
+                    # (tidak perlu — loop topic_key akan goto baru)
+
+            except Exception as e:
+                print(Fore.RED + f"   ❌ Topic '{topic_key}' error: {e}")
+                traceback.print_exc()
+                continue
+
+        print(Fore.GREEN + f"\n   ✅ Google News Playwright: total {len(all_articles)} artikel trending")
+
+    except Exception as e:
+        print(Fore.RED + f"   ❌ Google News Playwright fatal: {e}")
+        traceback.print_exc()
+    finally:
+        try:
+            if ctx: ctx.close()
+            if pw:  pw.stop()
+        except Exception:
+            pass
+
+    return all_articles[:max_articles]
 
 
 # ============================================================================
@@ -1686,6 +1937,8 @@ class NewsScraperV2:
         dork_engines: Optional[List[str]] = None,
         chrome_dork: Optional[bool] = None,
         chrome_keyword: Optional[bool] = None,
+        direct_scrape: bool = False,
+        direct_sites: Optional[List[str]] = None,
     ) -> Dict:
         """
         Unified search dari builder UI.
@@ -1774,6 +2027,48 @@ class NewsScraperV2:
                         norm["platform"] = plat
                         all_arts.append(norm)
 
+                # ── Direct Scraping — langsung ke search endpoint situs berita ──
+                if direct_scrape:
+                    ds_sites = (
+                        [s for s in direct_sites if s in DIRECT_SUPPORTED_SITES]
+                        if direct_sites
+                        else [p for p in plats if p in DIRECT_SUPPORTED_SITES]
+                    )
+                    ds_keyword = " ".join(kws) if kws else ""
+                    if ds_sites and ds_keyword:
+                        print(Fore.CYAN + f"\n   \U0001F310 DIRECT SCRAPE: sites={ds_sites} keyword='{ds_keyword}'")
+                        sub_queries.append(f"[direct] {ds_keyword}")
+                        try:
+                            ds_results = direct_scrape_sites(
+                                keyword=ds_keyword,
+                                sites=ds_sites,
+                                max_articles_per_site=max(max_per, 30),
+                                max_pages=5,
+                            )
+                            ds_added = 0
+                            for site_key, site_arts in ds_results.items():
+                                for art in site_arts:
+                                    norm = _normalize_article(
+                                        art,
+                                        art.get("source_type", f"direct_{site_key}"),
+                                        ds_keyword,
+                                        0,
+                                    )
+                                    aid = norm["article_id"]
+                                    if aid not in seen:
+                                        seen.add(aid)
+                                        norm["sub_query"] = f"[direct] {site_key}: {ds_keyword}"
+                                        norm["platform"] = site_key
+                                        all_arts.append(norm)
+                                        ds_added += 1
+                                src_label = f"direct_{site_key}"
+                                if src_label not in sources_used:
+                                    sources_used.append(src_label)
+                            print(Fore.GREEN + f"   \u2705 Direct scrape: +{ds_added} artikel baru")
+                        except Exception as e:
+                            print(Fore.RED + f"   \u274C Direct scrape error: {e}")
+                            traceback.print_exc()
+
                 all_arts.sort(key=lambda x: x.get("publish_ts") or 0, reverse=True)
                 all_arts = all_arts[:max_articles]
                 for i, a in enumerate(all_arts, 1):
@@ -1853,23 +2148,95 @@ class NewsScraperV2:
         return result
 
     # ── PUBLIC: get_trending ──────────────────────────────────────────────
-    def get_trending(self, region: str = DEFAULT_REGION) -> Dict:
+    def get_trending(
+        self,
+        region: str = DEFAULT_REGION,
+        topics: Optional[List[str]] = None,
+        include_perspectives: bool = True,
+        max_articles: int = 300,
+    ) -> Dict:
+        from ai_summarizer import summarize_trending, is_ai_available
+
         result: Dict = {
             "mode": "trending", "region": region,
             "scraped_at": datetime.now().isoformat(),
             "total_fetched": 0, "articles": [],
-            "success": False, "error": None,
+            "sources_used": [], "success": False, "error": None,
+            "ai_summary": None,
         }
-        print(Fore.CYAN + f"\n🔥 TRENDING NEWS: region={region}")
+        print(Fore.CYAN + f"\n[TRENDING] region={region} topics={topics} perspectives={include_perspectives}")
         try:
-            raw      = fetch_google_news_rss_trending(region)
-            articles = [_normalize_article(a, "google_rss_trending", "trending", i+1) for i, a in enumerate(raw)]
+            all_raw: List[Dict] = []
+            sources_used: List[str] = []
+
+            # ── Source 1: Google News RSS (selalu jalan) ──
+            try:
+                rss_raw = fetch_google_news_rss_trending(region)
+                if rss_raw:
+                    all_raw.extend(rss_raw)
+                    sources_used.append("google_rss_trending")
+                    print(Fore.GREEN + f"   RSS: {len(rss_raw)} artikel")
+            except Exception as e:
+                print(Fore.YELLOW + f"   RSS error: {e}")
+
+            # ── Source 2: Playwright (full Google News Topics page) ──
+            try:
+                pw_raw = fetch_google_news_trending_playwright(
+                    topics=topics,
+                    include_perspectives=include_perspectives,
+                    max_articles=max_articles,
+                    region=region,
+                )
+                if pw_raw:
+                    all_raw.extend(pw_raw)
+                    sources_used.append("google_news_playwright")
+                    print(Fore.GREEN + f"   Playwright: {len(pw_raw)} artikel")
+            except Exception as e:
+                print(Fore.YELLOW + f"   Playwright error: {e}")
+
+            # ── Normalize + dedup ──
+            seen: set = set()
+            articles: List[Dict] = []
+            for i, a in enumerate(all_raw):
+                src_type = a.get("source_type", "google_news_trending")
+                norm = _normalize_article(a, src_type, "trending", i + 1)
+                aid = norm["article_id"]
+                if aid not in seen:
+                    seen.add(aid)
+                    if a.get("topic"):
+                        norm["topic"] = a["topic"]
+                    articles.append(norm)
+
+            articles = articles[:max_articles]
+
             if self.fetch_full_text:
                 articles = batch_extract_full_text(articles)
-            result.update({"total_fetched": len(articles), "articles": articles, "success": True})
-            print(Fore.GREEN + f"✅ Trending: {len(articles)} artikel")
+
+            result.update({
+                "total_fetched": len(articles),
+                "articles": articles,
+                "sources_used": sources_used,
+                "success": True,
+            })
+            print(Fore.GREEN + f"[TRENDING] Total: {len(articles)} artikel unik")
+
+            # ── AI Summary ──
+            if is_ai_available() and articles:
+                try:
+                    ai_result = summarize_trending(
+                        articles=articles,
+                        region=region,
+                        topics_scraped=topics,
+                    )
+                    result["ai_summary"] = ai_result
+                    print(Fore.GREEN + f"[AI] Summary generated ({ai_result.get('articles_analyzed', 0)} articles analyzed)")
+                except Exception as e:
+                    print(Fore.YELLOW + f"[AI] Summary error: {e}")
+                    traceback.print_exc()
+
         except Exception as e:
             result["error"] = str(e)
+            traceback.print_exc()
         return result
 
     def save(self, data: Dict, filename: str) -> str:
